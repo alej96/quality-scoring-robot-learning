@@ -202,6 +202,8 @@ class DatasetContext:
     video_path_template: str | None = None
     chunks_size: int = 1000
     camera_names: list[str] = field(default_factory=list)
+    dead_cameras: frozenset[str] = frozenset()  # camera names that are near-black in
+    # *every* episode that reports stats for them -- see _dead_dataset_wide_cameras
 
     @classmethod
     def build(cls, ds: Dataset, cfg: Config, decode_video: bool = False) -> DatasetContext:
@@ -223,6 +225,7 @@ class DatasetContext:
             video_path_template=ds.video_path_template,
             chunks_size=ds.chunks_size,
             camera_names=ds.camera_names,
+            dead_cameras=_dead_dataset_wide_cameras(ds.episodes, cfg),
         )
         actions = [e.action for e in ds.episodes if e.action is not None and len(e.action) > 1]
         if not actions:
@@ -1011,17 +1014,65 @@ def check_video_sync(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
         )
 
 
+def _dead_dataset_wide_cameras(episodes: list[Episode], cfg: Config) -> frozenset[str]:
+    """Camera names that are near-black in *every* episode that reports stats for them.
+
+    Found on a real Hub dataset beyond the existing validation set
+    (``unitreerobotics/G1_Dex1_Assembling_Motor``, a Unitree G1 humanoid with two IR wrist
+    cameras alongside two stereo head cameras and two regular wrist cameras): all 20/20
+    episodes carried a `camera` ERROR for ``wrist_left_ir``/``wrist_right_ir`` (mean=0.000,
+    std=0.000 -- not just near-black but bit-identical zero -- on literally every episode),
+    at the check's max 50-point penalty each time (mean score 40.3, all 20 episodes below
+    70), while the other four cameras had ordinary, varying, non-zero means on every one of
+    the same episodes. ``check_camera``'s per-episode "disconnected camera or lens cap?"
+    framing assumes an independent, per-recording hardware failure, but the exact same two
+    cameras being zero on *every single episode of the whole dataset* -- with every other
+    camera fine throughout -- is the signature of a sensor that was simply never populated
+    for this recording setup (e.g. an IR stream not wired up or not needed for this task),
+    the same "dataset-wide placeholder, not an independent per-episode defect" pattern
+    already guarded against for a frozen action/state feature and a noise-dominated action
+    dim. Flagging it as a disconnection 20 separate times, each costing up to 50 points,
+    buries the dataset's real, otherwise-clean score under a problem no single episode can
+    be trimmed or dropped to fix. A camera only counts as dataset-wide dead when it has
+    stats in at least 2 episodes and is dead in all of them; if *every* camera in the
+    dataset would qualify (the whole video pipeline failed, not one unused sensor), none are
+    excluded, since that is a real, dataset-wide defect worth surfacing loudly rather than
+    silencing entirely.
+    """
+    stats_by_camera: dict[str, list[tuple[float, float]]] = {}
+    for ep in episodes:
+        for cam, stat in ep.camera_stats.items():
+            stats_by_camera.setdefault(cam, []).append(stat)
+    if not stats_by_camera:
+        return frozenset()
+    dead = {
+        cam
+        for cam, stats in stats_by_camera.items()
+        if len(stats) >= 2
+        and all(
+            mean <= cfg.camera_dark_mean_max and std <= cfg.camera_dark_std_max
+            for mean, std in stats
+        )
+    }
+    if dead == set(stats_by_camera):
+        return frozenset()
+    return frozenset(dead)
+
+
 def check_camera(ep: Episode, ctx: DatasetContext, cfg: Config, out: EpisodeResult) -> None:
     """A camera that's near-black for the whole episode: a disconnected camera, a lens cap
     left on, or video that failed to record. Uses the per-episode pixel mean/std LeRobot
     already writes to its own metadata (``meta/episodes`` on v3.0, ``episodes_stats.jsonl``
-    on v2.x); no video file is ever opened."""
+    on v2.x); no video file is ever opened. A camera that's near-black in *every* episode of
+    the dataset (``ctx.dead_cameras``) is excluded -- see ``_dead_dataset_wide_cameras``."""
     if not ep.camera_stats:
         return
     dead = [
         f"{cam} (mean={mean:.3f}, std={std:.3f})"
         for cam, (mean, std) in sorted(ep.camera_stats.items())
-        if mean <= cfg.camera_dark_mean_max and std <= cfg.camera_dark_std_max
+        if cam not in ctx.dead_cameras
+        and mean <= cfg.camera_dark_mean_max
+        and std <= cfg.camera_dark_std_max
     ]
     if dead:
         out.metrics["camera_dead_count"] = len(dead)

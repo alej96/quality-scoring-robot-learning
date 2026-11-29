@@ -1479,6 +1479,31 @@ def test_camera_dead(make_dataset, version):
     assert all("camera" not in _checks(r) for i, r in enumerate(results) if i != 4)
 
 
+@pytest.mark.parametrize("version", ["v3.0", "v2.1"])
+def test_camera_dead_in_every_episode_is_not_flagged(make_dataset, version):
+    # one camera (e.g. an IR stream never populated for this recording setup) is near-black
+    # in *every* episode of the whole dataset, while a second camera is fine throughout --
+    # found on a real Hub dataset (unitreerobotics/G1_Dex1_Assembling_Motor): the dead
+    # camera isn't a per-episode disconnection (there's no single episode to fix), so it
+    # shouldn't be flagged as one
+    specs = [EpisodeSpec(camera_dead=True, seed=i) for i in range(12)]
+    results = evaluate(load_dataset(make_dataset(specs, version=version, second_camera=True)))
+
+    assert all("camera" not in _checks(r) for r in results)
+    assert all("camera_dead_count" not in r.metrics for r in results)
+
+
+@pytest.mark.parametrize("version", ["v3.0", "v2.1"])
+def test_camera_dead_in_every_episode_still_flags_if_every_camera_is_dead(make_dataset, version):
+    # if *every* camera in the dataset is dead in every episode, that's a real, dataset-wide
+    # video failure worth surfacing loudly, not one unused sensor to silently exclude
+    specs = [EpisodeSpec(camera_dead=True, camera2_dead=True, seed=i) for i in range(12)]
+    results = evaluate(load_dataset(make_dataset(specs, version=version, second_camera=True)))
+
+    assert all("camera" in _checks(r) for r in results)
+    assert all(r.metrics["camera_dead_count"] == 2 for r in results)
+
+
 def test_gripper_chatter(make_dataset):
     # the operator rapidly double-taps the gripper for half a second: an anxious squeeze,
     # not a deliberate open/close

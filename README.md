@@ -177,6 +177,20 @@ prints a warning naming it (`action and observation.state never vary across any 
 this dataset; ...`) so a dataset-wide wall of `idle` flags isn't mistaken for a pile of
 unrelated recording failures.
 
+## A camera that's never populated
+
+Some real datasets configure a camera (e.g. an IR stream alongside the main RGB cameras)
+that LeRobot's own per-episode pixel mean/std reports as exactly zero mean and zero std in
+**every** episode, while every other camera in the dataset has ordinary, varying, non-zero
+stats throughout. `camera`'s "disconnected camera or lens cap?" framing assumes an
+independent, per-recording hardware failure, and that explanation falls apart when the same
+camera is "disconnected" on literally every single episode -- there's no one episode to fix
+or drop. `demoqc score` excludes a camera from the `camera` check once it's near-black in
+every episode that reports stats for it, so an unused/unpopulated sensor stream doesn't bury
+an otherwise-clean dataset's score under a problem no episode can be trimmed or dropped to
+fix. If *every* camera in the dataset would qualify, none are excluded, since a dataset with
+no working camera at all is a real, dataset-wide defect worth surfacing loudly.
+
 ## What it checks
 
 | Check | Detects | How |
@@ -185,7 +199,7 @@ unrelated recording failures.
 | `metadata` | episode length in metadata ≠ frames in data | `meta/episodes` vs data |
 | `integrity` | corrupted write or sensor glitch: NaN/Inf in `action` or `observation.state` | non-finite values per episode |
 | `video_sync` | video segment duration ≠ data duration (v3.0) | `videos/*/from_timestamp`, `to_timestamp` |
-| `camera` | a camera near-black for a whole episode (disconnected, lens cap) | per-episode pixel mean/std LeRobot already writes to its metadata; no video is ever opened |
+| `camera` | a camera near-black for a whole episode (disconnected, lens cap) | per-episode pixel mean/std LeRobot already writes to its metadata; no video is ever opened; a camera near-black in *every* episode of the dataset is excluded as an unused/unpopulated sensor rather than a per-episode disconnection |
 | `video_freeze` | a camera going black, freezing on one frame while the robot moves, or a video file failing to decode, partway through an episode | decode sampled frames and look for a partial near-black run, a near-identical run of frames during commanded motion, or a decode error; opt-in (`--decode-video`), see below |
 | `idle` | dead time at start/end (trimmable), long pauses, mostly-idle demos | action speed below 10% of the dataset's 75th-percentile speed |
 | `smoothness` | single-frame glitches, abrupt jumps, demos far jerkier than their peers | per-dimension step size vs dataset p99; log dimensionless jerk (LDLJ) robust z-score; a dim found to be a radian angle wrapped to [-π, π] (e.g. `eef_rot_euler_z`) is diffed on the circle, so a normal wrap-around crossing isn't mistaken for a jump; paired `_x_rad`/`_z_rad` axes of the same Euler-angle rotation whose combined step cancels out aren't mistaken for a jump either (a gimbal-lock representation artifact, not real motion); a dim whose own typical step size is a wild outlier among the dataset's other dims (e.g. an unused torso/neck joint, moved by nothing but its own sensor noise) is excluded from spike/jump detection entirely, and so is a dim whose own range (not just its step size) is a wild outlier -- a barely-used joint whose tiny noise, once divided by its own equally tiny range, can otherwise look like a normal dim's step size; on a bimanual robot, a whole unused "left"/"right" side (every one of its dims' own range decisively, consistently smaller than its named counterpart on the other side, e.g. a single-arm task on a dual-arm robot) is excluded the same way even though it's too large a fraction of the dataset's dims for those two tests alone to separate out; a gripper dim (named `*gripper*`, a VR-teleop controller's `*trigger*`/`*squeeze*`, or a dexterous hand's `*hand_joint*`) is excluded from spike/jump detection too, since its rare, deliberate full-range snap during a grasp/release is invisible to a percentile-based baseline and `gripper_chatter` already covers real gripper misbehaviour; a group of 4 action dims found to be a unit quaternion (e.g. `left_ee.qw`/`qx`/`qy`/`qz`, confirmed by their sum-of-squares staying at 1 across the whole dataset, not just by name) has its sign made continuous frame-to-frame, so an arbitrary sign flip between two frames -- `q` and `-q` represent the exact same orientation -- isn't mistaken for all 4 dims jumping by their full range at once; a pair of dims found to be a *half* unit quaternion (e.g. a wheeled base's yaw stored as `base_orient_quat_w`/`quat_z`, with no `qx`/`qy` feature at all) has its step replaced by the actual rotation angle recovered via `atan2`, so an ordinary, modest, perfectly smooth turn isn't mistaken for an abrupt jump just because `cos(theta/2)` barely moves near `theta=0` while its own dataset-wide scale is equally tiny; consecutive big-step frames on the same dim are one "jump" rather than one per frame (a sustained, continuous motion), and a short same-direction gap in that run (ordinary frame-to-frame measurement noise, not a pause) is bridged rather than splitting one real event into several |
