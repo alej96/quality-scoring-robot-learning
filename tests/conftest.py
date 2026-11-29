@@ -33,6 +33,9 @@ class EpisodeSpec:
     state_decorrelated: bool = False  # state is unrelated motion, not a delayed copy of action
     gripper_chatter_at: tuple[int, int] | None = None  # [start, end) frames of rapid toggling
     camera_dead: bool = False  # the episode's camera stats are near-black (disconnected?)
+    camera2_dead: bool = False  # same, for the optional second camera (write_dataset's
+    # ``second_camera=True``); lets a test make one camera dead dataset-wide while the
+    # other stays healthy, or make both dead dataset-wide
     nan_action_at: list[int] = field(default_factory=list)  # frames with NaN in action[dim 0]
     nan_state_at: list[int] = field(default_factory=list)  # frames with NaN in state[dim 0]
     nan_gripper_at: list[int] = field(default_factory=list)  # frames with NaN in action[gripper]
@@ -140,6 +143,7 @@ def write_dataset(
     omit_action_state: bool = False,
     structured_action_state: bool = False,
     mixed_dtype_files: bool = False,
+    second_camera: bool = False,
 ) -> Path:
     """``data_files`` > 1 spreads the episodes over that many v3.0 data files.
 
@@ -165,7 +169,10 @@ def write_dataset(
     ``action``/``observation.state`` columns as ``float64`` while every other data file keeps
     the usual ``float32``, matching a real dataset
     (``RoboCOIN/Agilex_Cobot_Magic_place_towel_flat``) whose parquet files disagree on the
-    dtype of the same column across the dataset.
+    dtype of the same column across the dataset. ``second_camera`` adds a second camera
+    (``observation.images.wrist``, controlled per-episode by ``EpisodeSpec.camera2_dead``)
+    alongside the usual ``observation.images.top``, so a test can make one camera
+    dataset-wide dead while the other stays healthy.
     """
     (root / "meta").mkdir(parents=True)
     (root / "data" / "chunk-000").mkdir(parents=True)
@@ -204,6 +211,8 @@ def write_dataset(
             "episode_index": _stats(np.full(n, ep)),
             "observation.images.top": _image_stats(rng, n, dead=spec.camera_dead),
         }
+        if second_camera:
+            stats["observation.images.wrist"] = _image_stats(rng, n, dead=spec.camera2_dead)
         if not omit_action_state and not structured_action_state:
             stats["action"] = _stats(action)
             stats["observation.state"] = _stats(state)
@@ -215,6 +224,14 @@ def write_dataset(
                 "data/file_index": ep * data_files // len(specs),
                 "videos/observation.images.top/chunk_index": 0,
                 "videos/observation.images.top/file_index": 0,
+                **(
+                    {
+                        "videos/observation.images.wrist/chunk_index": 0,
+                        "videos/observation.images.wrist/file_index": 0,
+                    }
+                    if second_camera
+                    else {}
+                ),
                 **{f"stats/{f}/{k}": v for f, st in stats.items() for k, v in st.items()},
                 "tasks": ["pick the cube"],
                 "length": n + spec.meta_length_delta,
@@ -222,6 +239,14 @@ def write_dataset(
                 "dataset_to_index": index + n,
                 "videos/observation.images.top/from_timestamp": 100.0,
                 "videos/observation.images.top/to_timestamp": 100.0 + span,
+                **(
+                    {
+                        "videos/observation.images.wrist/from_timestamp": 100.0,
+                        "videos/observation.images.wrist/to_timestamp": 100.0 + span,
+                    }
+                    if second_camera
+                    else {}
+                ),
             }
         )
         index += n
@@ -251,6 +276,17 @@ def write_dataset(
         state_names_out = state_names
     info["features"] = {
         "observation.images.top": {"dtype": "video", "shape": [480, 640, 3], "names": None},
+        **(
+            {
+                "observation.images.wrist": {
+                    "dtype": "video",
+                    "shape": [480, 640, 3],
+                    "names": None,
+                }
+            }
+            if second_camera
+            else {}
+        ),
         "timestamp": {"dtype": "float32", **scalar},
         "frame_index": {"dtype": "int64", **scalar},
         "episode_index": {"dtype": "int64", **scalar},
@@ -314,6 +350,8 @@ def write_dataset(
         "episode_index": _stats(all_frames["episode_index"].to_numpy()),
         "observation.images.top": _image_stats(rng, index),
     }
+    if second_camera:
+        dataset_stats["observation.images.wrist"] = _image_stats(rng, index)
     if not omit_action_state and not structured_action_state:
         dataset_stats["action"] = _stats(np.stack(all_frames["action"]))
         dataset_stats["observation.state"] = _stats(np.stack(all_frames["observation.state"]))
@@ -367,6 +405,7 @@ def make_dataset(tmp_path):
         omit_action_state: bool = False,
         structured_action_state: bool = False,
         mixed_dtype_files: bool = False,
+        second_camera: bool = False,
     ) -> Path:
         return write_dataset(
             tmp_path / f"ds-{version}",
@@ -380,6 +419,7 @@ def make_dataset(tmp_path):
             omit_action_state,
             structured_action_state,
             mixed_dtype_files,
+            second_camera,
         )
 
     return _make
