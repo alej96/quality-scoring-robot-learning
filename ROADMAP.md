@@ -9,6 +9,53 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_camera` flagging a camera that's never populated as a per-episode
+      disconnection on every single episode.** Found by running `demoqc score` against a
+      real Hub dataset beyond the existing validation set
+      (`unitreerobotics/G1_Dex1_Assembling_Motor`, a Unitree G1 humanoid with dexterous
+      hands, found via `list_datasets(filter="LeRobot", sort="downloads")`): all 20/20
+      episodes carried a `camera` ERROR for `observation.images.wrist_left_ir`/
+      `wrist_right_ir` (mean=0.000, std=0.000 -- bit-identical zero, not just near-black --
+      on every episode) at the check's max 50-point penalty each time, tanking the mean
+      score to 40.3 with all 20 episodes below 70, while the dataset's other four cameras
+      (two head-stereo, two regular wrist) had ordinary, varying, non-zero means on every
+      one of the same episodes. Root cause: `check_camera`'s "disconnected camera or lens
+      cap?" framing assumes an independent, per-recording hardware failure, but the exact
+      same two cameras being zero on literally every episode of the whole dataset -- with
+      every other camera fine throughout -- is the signature of a sensor that was simply
+      never populated for this recording setup (most likely an IR stream not wired up or
+      not needed for this task), the same "dataset-wide placeholder, not an independent
+      per-episode defect" pattern already guarded against for a frozen action/state feature
+      and a noise-dominated action dim -- just not yet extended to a camera. Fixed by adding
+      `checks._dead_dataset_wide_cameras`, called from `DatasetContext.build`: a camera
+      counts as dataset-wide dead only when it has stats in at least 2 episodes and is dead
+      (by the existing `camera_dark_mean_max`/`camera_dark_std_max` thresholds) in *all* of
+      them; `check_camera` then excludes any such camera from its per-episode flagging via
+      the new `ctx.dead_cameras`. If *every* camera in the dataset would qualify (the whole
+      video pipeline failed, not one unused sensor), none are excluded, since that's a real,
+      dataset-wide defect worth surfacing loudly rather than silencing entirely. New
+      `tests/test_checks.py::test_camera_dead_in_every_episode_is_not_flagged` (a new
+      `second_camera` flag on `tests/conftest.py`'s `write_dataset`, plus a new
+      `EpisodeSpec.camera2_dead` field, add a second always-present camera so a test can
+      make one camera dataset-wide dead while the other stays healthy) and
+      `test_camera_dead_in_every_episode_still_flags_if_every_camera_is_dead` (both cameras
+      dead dataset-wide) both run against v3.0 and v2.1; the first fails without this change
+      (confirmed directly: asserts no episode carries a `camera` flag and gets one on every
+      episode instead, reproducing the real dataset's false positive exactly), the second
+      locks in the "don't silence everything" safety net. The existing
+      `test_camera_dead` (one episode's camera dead, not dataset-wide) is unaffected, since
+      that camera is fine in the other 11 episodes. Validated on the real dataset: `demoqc
+      score unitreerobotics/G1_Dex1_Assembling_Motor --max-episodes 20` went from mean 40.3
+      (20/20 episodes below 70, `camera` x20) to mean 90.3 (1/20 below 70, 0 `camera`
+      flags) -- the real `gripper_chatter` x9 and `smoothness` x7 flags on the same episodes
+      are unaffected, confirming this only removes the one flag that was never a real
+      per-episode defect. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) via `git stash`
+      before/after and got byte-identical mean scores and flag counts on all five (97.0 /
+      94.6 / 89.3 / 99.9 / 95.3), confirming this is a no-op whenever a dataset has no
+      camera that's dead in literally every episode. Also ran `pytest -m network`: all
+      network tests pass.
 - [x] **Fix `check_smoothness` flagging scattered noise on a whole unused bimanual side as
       abrupt action jumps.** Found by running `demoqc score` against real Hub datasets
       beyond the existing validation set (`RoboCOIN/AI2_Alphabot_2_package_fruit`,
@@ -2397,3 +2444,8 @@ Work top-down through **Next up**. Each item should ship in one focused session
   or unreachable Hub repo id -- `dataset.py`'s `_download` called `snapshot_download` with
   no exception handling at all. See the "Next up" entry for the full root cause and
   validation details.
+- 2026-11-29: Fixed `check_camera` flagging a camera that's never populated for a whole
+  dataset (e.g. an unused IR stream) as a per-episode "disconnected camera" on every single
+  episode -- `unitreerobotics/G1_Dex1_Assembling_Motor` went from mean 40.3 (20/20 episodes
+  below 70, `camera` x20) to mean 90.3 (1/20 below 70, 0 `camera` flags). See the "Next up"
+  entry for the full root cause and validation details.
