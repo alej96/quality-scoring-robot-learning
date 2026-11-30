@@ -1529,6 +1529,60 @@ Work top-down through **Next up**. Each item should ship in one focused session
       (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`) and
       `pytest -m network`: byte-identical mean scores to every prior Log entry (97.1 / 92.9),
       confirming this is a no-op on every load that actually succeeds.
+- [x] **Fix `check_smoothness` flagging an axis-angle rotation vector's sign flip at the
+      θ=π singularity as an abrupt action jump.** Found by running `demoqc score` against a
+      real Hub dataset beyond the existing validation set
+      (`RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box`, found via `list_datasets(filter=
+      "LeRobot", sort="downloads")`): 6/20 episodes carried a `smoothness` "2 abrupt action
+      jump(s)" flag (mean score 95.8), every one on `left_eef_rot_euler_x_rad`/`_y_rad`/
+      `_z_rad` simultaneously, at exactly 2 frames per episode. Per-frame inspection of the
+      raw action values found the cause: despite the `_euler_` name, these three dims are
+      not independent Euler angles but an axis-angle *rotation vector* (direction = axis,
+      magnitude = rotation angle in radians) -- at the flagged frames all three components
+      flip sign at once (e.g. `(-2.4374, -1.8344, -0.7481)` -> `(2.4297, 1.8372, 0.7411)`)
+      while their combined norm stays almost exactly π before and after (confirmed directly
+      via Rodrigues' formula: the two vectors' rotation matrices agree to within 0.013, i.e.
+      the end effector's real orientation barely moved). This is the standard axis-angle
+      ambiguity -- a rotation by angle θ about axis `n` is the exact same rotation as θ
+      about `-n` only when θ=π -- and is a different root cause from both already-fixed
+      rotation-representation artifacts: unlike a gimbal-lock pair (two axes trading off
+      while a third holds a near-constant combination), all three dims move together here;
+      unlike a quaternion sign flip (`q`/`-q` always the same orientation, no singularity
+      needed), this ambiguity only holds right at the θ=π boundary, so the correction can't
+      simply free-flip the sign everywhere the way `_correct_quaternion_signs` does. Fixed
+      by adding `checks._rotation_vector_groups` (`DatasetContext.build`): finds candidate
+      x/y/z triples by feature-name suffix (reusing `_angular_pair_axes`' convention, now
+      requiring all three axes), then confirms from the data that the group's combined norm
+      never exceeds π by more than `Config.rotvec_norm_tol` and genuinely reaches within
+      `Config.rotvec_pi_reach` of π somewhere in the dataset -- rejecting both a naming
+      coincidence and a real per-axis Euler triple, whose combined norm has no reason to
+      stay bounded by π at all. `checks._suppress_rotation_vector_flips`, called from
+      `check_smoothness` right after the existing gimbal-lock-pair suppression, then clears
+      a flagged frame on all three dims of a trusted group whenever both frames' own norm is
+      within `Config.rotvec_pi_tol` of π *and* flipping the later frame's sign would shrink
+      the raw distance between them to under `Config.rotvec_cancel_frac` of its unflipped
+      value -- a frame where the vector genuinely jumps (not a sign flip) never satisfies
+      this and stays flagged. New
+      `tests/test_checks.py::test_smoothness_ignores_rotation_vector_sign_flip` builds a
+      synthetic dataset by hand (a normal joint dim plus an x/y/z rotation-vector group held
+      near `+π·axis` then flipped to `-π·axis` mid-episode, representing the same
+      orientation; a second episode with a real, unrelated jump on the joint dim only) and
+      asserts the flip episode gets zero smoothness flags while the genuine-jump episode is
+      still flagged; fails without this change (confirmed via `git stash` on just
+      `src/demoqc/checks.py` -- the flip episode asserts `1 == 0` on `jumps`, reproducing the
+      real dataset's false positive exactly). Validated on the real dataset: `demoqc score
+      RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box --max-episodes 20` went from mean 95.8
+      (6/20 episodes, `smoothness` x6) to 98.8 (0 `smoothness` flags, only the pre-existing
+      `idle`/`length` ones remain). Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry (97.1 / 92.9 /
+      92.2 / 99.2 / 95.2), plus both Euler-angle gimbal-lock datasets from that fix's own
+      validation (`RoboCOIN/Agilex_Cobot_Magic_place_towel_flat`, `_heat_burger`, at
+      `--max-episodes 20`: 93.6/0 `smoothness` and 94.1/1 `smoothness`, matching that fix's
+      own recorded numbers), confirming this is a no-op whenever a dataset has no x/y/z
+      group whose combined norm actually reaches near π. Also ran `pytest -m network`: all
+      network tests pass.
 
 ## Needs the owner
 
@@ -2449,3 +2503,9 @@ Work top-down through **Next up**. Each item should ship in one focused session
   episode -- `unitreerobotics/G1_Dex1_Assembling_Motor` went from mean 40.3 (20/20 episodes
   below 70, `camera` x20) to mean 90.3 (1/20 below 70, 0 `camera` flags). See the "Next up"
   entry for the full root cause and validation details.
+- 2026-11-30: Fixed `check_smoothness` flagging an axis-angle rotation vector's sign flip at
+  its θ=π singularity as an abrupt action jump -- a dim named like a per-axis Euler angle
+  (`eef_rot_euler_x/y/z_rad`) can actually be a 3-component rotation vector whose sign is
+  ambiguous right at π radians. `RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box` went from
+  mean 95.8 (6/20 episodes, `smoothness` x6) to 98.8 (0 `smoothness` flags). See the "Next
+  up" entry for the full root cause and validation details.
