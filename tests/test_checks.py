@@ -273,6 +273,79 @@ def test_smoothness_ignores_gimbal_lock_pair_cancellation():
     assert "smoothness" in _checks(jump_result)
 
 
+def _rotation_vector_dataset() -> Dataset:
+    """A synthetic dataset with one action dim group that's an axis-angle rotation vector
+    (``eef_rot_euler_x/y/z_rad``, misnamed like the real dataset this was found on) plus a
+    normal, unrelated joint dim.
+
+    Built by hand for the same reason as ``_gimbal_lock_dataset``: it needs a group whose
+    combined norm genuinely reaches close to pi (so ``_rotation_vector_groups`` trusts it),
+    with one episode where the vector's sign flips outright at that singularity -- the real
+    dataset's failure mode -- without the underlying orientation actually changing.
+    """
+    n = 90  # 3s at FPS
+    t = np.arange(n)
+    names = ["eef_rot_euler_x_rad", "eef_rot_euler_y_rad", "eef_rot_euler_z_rad", "joint"]
+    axis = np.array([0.3, 0.6, 0.7])
+    axis = axis / np.linalg.norm(axis)
+
+    def episode(idx: int, v: np.ndarray, jump_at: int | None = None) -> Episode:
+        joint = 5.0 * np.sin(2 * np.pi * t / n) + 0.01 * idx
+        if jump_at is not None:
+            joint = joint.copy()
+            joint[jump_at:] += 40.0  # a real, unrelated abrupt jump, not a sign flip
+        action = np.concatenate([v, joint[:, None]], axis=1)
+        return Episode(
+            index=idx, timestamps=t / FPS, frame_index=t, action=action, state=action.copy()
+        )
+
+    # small, continuous rotation well short of the pi singularity: a normal step_p99
+    # baseline, never itself near the ambiguity this fix guards against
+    clean = [
+        episode(i, axis * (0.4 * np.sin(2 * np.pi * t / n) + 0.01 * i)[:, None]) for i in range(6)
+    ]
+
+    # held just under +pi*axis, then flips to just under -pi*axis mid-episode: the exact
+    # same orientation (rotation by ~pi about axis == rotation by ~pi about -axis),
+    # represented discontinuously
+    flip_v = np.tile(axis * (np.pi - 0.05), (n, 1))
+    flip_v[45:] = -axis * (np.pi - 0.03)
+    flip_ep = episode(6, flip_v)
+
+    # a real, unrelated jump on the joint dim only, at the same frame -- must still flag
+    jump_v = np.tile(axis * (np.pi - 0.05), (n, 1))
+    jump_ep = episode(7, jump_v, jump_at=45)
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, flip_ep, jump_ep],
+        action_names=names,
+    )
+
+
+def test_smoothness_ignores_rotation_vector_sign_flip():
+    # Found on a real Hub dataset (RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box): despite
+    # being named "..._rot_euler_x/y/z_rad", these 3 action dims are actually an axis-angle
+    # rotation vector, and 6/20 episodes carried a `smoothness` "abrupt action jump(s)" flag
+    # whenever the vector's magnitude passed through pi and its sign flipped outright, even
+    # though the robot's real orientation barely changed (confirmed directly: converting both
+    # vectors to a rotation matrix agrees to within 0.013).
+    results = {r.episode_index: r for r in evaluate(_rotation_vector_dataset())}
+
+    flip_result = results[6]
+    assert flip_result.metrics["spikes"] == 0
+    assert flip_result.metrics["jumps"] == 0
+    assert not [f for f in flip_result.flags if f.check == "smoothness"], flip_result.flags
+
+    # the fix must not blind the check to a real jump on an unrelated dim
+    jump_result = results[7]
+    assert jump_result.metrics["jumps"] > 0
+    assert "smoothness" in _checks(jump_result)
+
+
 def _quaternion_dataset() -> Dataset:
     """A synthetic dataset with one action dim group that's a unit quaternion
     (``ee_rot.qw/qx/qy/qz``, a smoothly rotating end-effector orientation) plus a normal,

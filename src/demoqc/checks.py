@@ -92,6 +92,16 @@ class Config:
     quaternion_norm_tol: float = 0.05  # a candidate group of 4 action dims (by feature name)
     # is only trusted as a real unit quaternion if its dataset-wide sum-of-squares stays
     # within this of 1.0 -- rejects a false grouping from naming coincidence alone
+    rotvec_norm_tol: float = 0.05  # a candidate x/y/z rotation-vector group (by feature name)
+    # is only trusted as a real axis-angle representation if its dataset-wide combined norm
+    # never exceeds pi by more than this
+    rotvec_pi_reach: float = 0.3  # the group's combined norm must also get at least this
+    # close to pi somewhere in the dataset -- otherwise the trajectory never visits the
+    # singularity this fix guards and the group is left alone
+    rotvec_pi_tol: float = 0.3  # a sign-flip jump is only cancelled when both frames' own
+    # combined norm is within this of pi
+    rotvec_cancel_frac: float = 0.25  # cancels if the *flipped* distance between consecutive
+    # frames is below this fraction of the raw (unflipped) distance
 
     def with_overrides(self, values: dict[str, object], source: str = "--config") -> Config:
         """Return a copy with ``values`` applied, validating keys and types.
@@ -186,6 +196,9 @@ class DatasetContext:
     half_quaternion_groups: list[tuple[int, int, float]] = field(default_factory=list)  # (w, a,
     # scale) pairs of action dims that together form a *half* unit quaternion (a single-axis
     # rotation, e.g. a wheeled base's yaw) -- see _half_quaternion_action_groups
+    rotation_vector_groups: list[tuple[int, int, int]] = field(default_factory=list)  # groups
+    # of 3 action dims (x, y, z) that together form an axis-angle rotation vector, whose sign
+    # can flip outright at the theta=pi singularity -- see _rotation_vector_groups
     stale_state_baseline: float = 0.0  # dataset's own median per-episode stale-state fraction;
     # some robots (e.g. a humanoid whose chassis/arm state publishes slower than the logging
     # fps) hold observation.state for a frame or two on every episode as a hardware artifact,
@@ -252,6 +265,7 @@ class DatasetContext:
         scale = np.where(scale > 1e-9, scale, np.nan)  # constant dims are ignored
         angular_dims = _angular_action_dims(allA, cfg)
         angular_pairs = _angular_pair_axes(ds.action_names, angular_dims)
+        rotation_vector_groups = _rotation_vector_groups(ds.action_names, allA, cfg)
         quaternion_groups = _quaternion_action_groups(ds.action_names, allA, cfg)
         corrected_actions = [_correct_quaternion_signs(a, quaternion_groups) for a in actions]
         steps = np.concatenate(
@@ -309,6 +323,7 @@ class DatasetContext:
             sync_dims=sync_dims,
             angular_dims=angular_dims,
             angular_pairs=angular_pairs,
+            rotation_vector_groups=rotation_vector_groups,
             quaternion_groups=quaternion_groups,
             half_quaternion_groups=half_quaternion_groups,
             stale_state_baseline=stale_state_baseline,
@@ -662,6 +677,90 @@ def _suppress_gimbal_lock_pairs(
         cancels = flagged & (best_combo < cancel_frac * dominant)
         big[cancels, a] = False
         big[cancels, b] = False
+
+
+def _rotation_vector_groups(
+    action_names: list[str] | None, allA: np.ndarray, cfg: Config
+) -> list[tuple[int, int, int]]:
+    """Groups of 3 action dims (x, y, z sharing a feature-name prefix ending in ``_rad``,
+    e.g. ``left_eef_rot_euler_x/y/z_rad``) that together encode an axis-angle *rotation
+    vector* rather than three independent Euler angles.
+
+    Found on a real Hub dataset beyond the existing validation set
+    (``RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box``): despite the ``_euler_`` name,
+    6/20 episodes carried a `smoothness` "abrupt action jump(s)" flag on
+    ``left_eef_rot_euler_x/y/z_rad``, each flagged frame showing all three dims flip sign at
+    once (e.g. ``(-2.44, -1.83, -0.75)`` -> ``(2.43, 1.84, 0.74)``) while their *combined*
+    norm stayed almost exactly pi before and after -- confirmed directly that converting
+    both vectors to a rotation matrix via Rodrigues' formula gives matrices agreeing to
+    within 0.013, i.e. the robot's real orientation barely changed. That's the standard
+    axis-angle ambiguity: a rotation by angle theta about axis n is the exact same rotation
+    as theta about -n only when theta is exactly pi, so a trajectory whose rotation
+    magnitude passes through pi can have its vector's sign flip outright with no real
+    motion -- a different root cause from the already-fixed gimbal-lock pair (two axes
+    trading off while a third holds a near-constant combination) and quaternion sign-flip
+    (always valid, not just near a singularity) cases. Candidate groups are found by name
+    (the same x/z-suffix convention as ``_angular_pair_axes``, now requiring all three axes
+    rather than just two), then confirmed from the data: real per-axis Euler angles
+    (``_angular_action_dims``/``_angular_pair_axes``) wrap independently with no reason to
+    keep their *combined* norm bounded by pi, so a group is only trusted if its dataset-wide
+    norm never exceeds pi by more than ``rotvec_norm_tol`` *and* actually reaches within
+    ``rotvec_pi_reach`` of pi at least once -- i.e. the trajectory actually visits the
+    singularity this fix guards against -- the same "name narrows the search, data decides"
+    approach already used for quaternion groups.
+    """
+    if action_names is None:
+        return []
+    groups: dict[str, dict[str, int]] = {}
+    for i, name in enumerate(action_names):
+        m = _AXIS_SUFFIX.match(name) if name else None
+        if m:
+            groups.setdefault(m.group(1), {})[m.group(2).lower()] = i
+    out = []
+    for g in groups.values():
+        if not all(c in g for c in "xyz") or len(g) != 3:
+            continue
+        cols = (g["x"], g["y"], g["z"])
+        norm = np.sqrt(np.nansum(allA[:, cols] ** 2, axis=1))
+        finite = np.isfinite(norm)
+        if finite.sum() < 10:
+            continue
+        peak = float(np.nanmax(norm[finite]))
+        if peak > np.pi + cfg.rotvec_norm_tol or peak < np.pi - cfg.rotvec_pi_reach:
+            continue
+        out.append(cols)
+    return out
+
+
+def _suppress_rotation_vector_flips(
+    action: np.ndarray,
+    big: np.ndarray,
+    groups: list[tuple[int, int, int]],
+    pi_tol: float,
+    cancel_frac: float,
+) -> None:
+    """Clear a spike/jump flag on a rotation-vector triple (see ``_rotation_vector_groups``)
+    when consecutive frames are the same orientation's two antipodal representations at the
+    theta=pi singularity, rather than real motion: both frames' own combined norm must sit
+    within ``pi_tol`` of pi, and flipping the later frame's sign must shrink the distance
+    between them to below ``cancel_frac`` of the raw (unflipped) distance. Mutates ``big``
+    in place.
+    """
+    for x, y, z in groups:
+        cols = [x, y, z]
+        flagged = big[:, x] | big[:, y] | big[:, z]
+        if not flagged.any():
+            continue
+        v = action[:, cols]
+        norm = np.linalg.norm(v, axis=1)
+        near_pi = np.abs(norm - np.pi) < pi_tol
+        both_near_pi = near_pi[:-1] & near_pi[1:]
+        orig_dist = np.linalg.norm(v[1:] - v[:-1], axis=1)
+        flip_dist = np.linalg.norm(v[1:] + v[:-1], axis=1)
+        cancels = flagged & both_near_pi & (flip_dist < cancel_frac * orig_dist)
+        big[cancels, x] = False
+        big[cancels, y] = False
+        big[cancels, z] = False
 
 
 _QUATERNION_SUFFIX = re.compile(r"^(.+?)[._-]?q(?:uat)?[._-]?([wxyz])$", re.IGNORECASE)
@@ -1262,6 +1361,10 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
     big = np.abs(step) > limit
     if ctx.angular_pairs:
         _suppress_gimbal_lock_pairs(ep.action, big, ctx.angular_pairs, cfg.angular_pair_cancel_frac)
+    if ctx.rotation_vector_groups:
+        _suppress_rotation_vector_flips(
+            ep.action, big, ctx.rotation_vector_groups, cfg.rotvec_pi_tol, cfg.rotvec_cancel_frac
+        )
     any_big = big.any(axis=1)
     # a glitch is a large step immediately reversed by a large step on the same dim. This
     # must run on the *un-bridged* big frames: bridging below fills in frames whose own
