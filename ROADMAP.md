@@ -1583,6 +1583,47 @@ Work top-down through **Next up**. Each item should ship in one focused session
       own recorded numbers), confirming this is a no-op whenever a dataset has no x/y/z
       group whose combined norm actually reaches near π. Also ran `pytest -m network`: all
       network tests pass.
+- [x] **Fix `check_smoothness`/`check_gripper_chatter` not recognizing a dexterous hand's
+      per-finger-name action dims as the gripper-equivalent dims they are.** Found by
+      running `demoqc score` against a real Hub dataset beyond the existing validation set
+      (`louis-shadow/ur10e_wuji_2_pipette_subset_noarmq_trimmed`, a UR10e arm with a
+      tendon-sensed dexterous hand, found via `list_datasets(filter="LeRobot",
+      sort="createdAt")`): 3/20 episodes carried a `smoothness` "abrupt action jump(s)"
+      flag (mean score 99.2), on a dataset whose other checks looked clean. Per-dim
+      inspection of the three flagged frames found the cause: each was frame 1 (the very
+      start of the episode) on a different `hand_<finger>_S1` dim (`hand_pinky_S1`,
+      `hand_thumb_S1`, `hand_middle_S1`) -- a finger segment's tendon-sensor reading
+      stepping by ~0.2 (a sizeable fraction of that dim's own ~0.3 range) as the hand
+      closes from its rest pose, exactly the already-fixed "steady setpoint, snaps through
+      its own range in a couple of frames during a deliberate grasp" pattern
+      (`_exclude_gripper_dims`/`check_gripper_chatter`), just under a per-finger-name naming
+      convention (`hand_thumb_S1`..`hand_pinky_S4`, one dim per finger per sensed segment)
+      instead of the already-covered per-joint-number one (`left_hand_joint_1_rad`) --
+      `gripper_dims`' `_GRIPPER_NAME_KEYWORDS` match never found them, so they were invisible
+      to both the exclusion and to `gripper_chatter`'s own toggle-counting. Fixed by adding
+      `"hand_thumb"`, `"hand_index"`, `"hand_middle"`, `"hand_ring"` and `"hand_pinky"` to
+      `_GRIPPER_NAME_KEYWORDS`, each specific enough (an eef/wrist pose dim would have to
+      coincidentally be named after a finger, not just "hand") to keep the same safety
+      margin the existing "hand_joint" keyword already relies on instead of bare "hand".
+      New `tests/test_checks.py::test_gripper_dims_matches_dexterous_hand_finger_name_dims`
+      (asserts `DatasetContext.build(...).gripper_dims` directly) and
+      `test_smoothness_ignores_dexterous_hand_finger_name_snap` (the full false-positive
+      reproduction, reusing the existing `_gripper_snap_dataset` fixture with its last dim
+      renamed to `"hand_index_S2"`) both fail without this change (confirmed via `git
+      stash` on just `src/demoqc/checks.py` -- `gripper_dims == []` and every "clean"
+      episode asserts `1 == 0` on `jumps`, reproducing the real dataset's false positives
+      exactly). Validated on the real dataset: `demoqc score
+      louis-shadow/ur10e_wuji_2_pipette_subset_noarmq_trimmed --max-episodes 20` went from
+      mean 99.2 (`smoothness` x3) to 100.0 (0 flags). Re-ran the full existing validation
+      set (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores to every prior Log entry (97.1 / 92.9 / 92.2 / 99.2 /
+      95.2), plus every real dataset with an existing `gripper_dims` match
+      (`RoboCOIN/Unitree_G1edu_u3_place_bread_1`, `BitRobot/HIW-500-LeRobot`,
+      `allenai/MolmoAct2-BimanualYAM-Dataset`) reproduced its existing validated mean score
+      and flag counts exactly (98.2/smoothness x1+gripper_chatter x1, 74.2/smoothness
+      x23+gripper_chatter x6, 92.9/idle only), confirming this only adds a match for the
+      new per-finger-name convention and is a no-op everywhere else.
 
 ## Needs the owner
 
@@ -2509,3 +2550,8 @@ Work top-down through **Next up**. Each item should ship in one focused session
   ambiguous right at π radians. `RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box` went from
   mean 95.8 (6/20 episodes, `smoothness` x6) to 98.8 (0 `smoothness` flags). See the "Next
   up" entry for the full root cause and validation details.
+- 2026-12-01: Fixed `check_smoothness`/`check_gripper_chatter` not recognizing a dexterous
+  hand's per-finger-name action dims (`hand_thumb_S1`..`hand_pinky_S4`) as the
+  gripper-equivalent dims they are -- found on
+  `louis-shadow/ur10e_wuji_2_pipette_subset_noarmq_trimmed` (mean 99.2, `smoothness` x3 ->
+  100.0, 0 flags). See the "Next up" entry for the full root cause and validation details.
