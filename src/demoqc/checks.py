@@ -491,7 +491,17 @@ def _unused_side_dims(names: list[str] | None, scale: np.ndarray, min_ratio: flo
     return [i for i, name in enumerate(lower) if unused_side in name]
 
 
-_GRIPPER_NAME_KEYWORDS = ("gripper", "trigger", "squeeze", "hand_joint")
+_GRIPPER_NAME_KEYWORDS = (
+    "gripper",
+    "trigger",
+    "squeeze",
+    "hand_joint",
+    "hand_thumb",
+    "hand_index",
+    "hand_middle",
+    "hand_ring",
+    "hand_pinky",
+)
 # "trigger"/"squeeze" cover VR-controller teleop naming (e.g. a Quest-style controller's
 # index-trigger/grip-squeeze axis driving a humanoid hand's open/close), the same
 # near-binary actuator pattern as a literal "*gripper*" dim -- see _exclude_gripper_dims.
@@ -501,6 +511,13 @@ _GRIPPER_NAME_KEYWORDS = ("gripper", "trigger", "squeeze", "hand_joint")
 # through its range in 1-2 frames during a deliberate grasp/release, exactly the gripper
 # pattern -- "hand_joint" rather than bare "hand" so an eef/wrist pose dim incidentally
 # named "*_hand_pos_*"/"*_hand_rot_*" (continuous, not near-binary) isn't swept in too.
+# "hand_thumb"/"hand_index"/"hand_middle"/"hand_ring"/"hand_pinky" cover the same
+# dexterous-hand pattern under a per-finger-name (rather than per-joint-number) naming
+# convention, e.g. a tendon-sensed hand's "hand_thumb_S1".."hand_pinky_S4" (one dim per
+# finger per sensed segment) -- same steady-setpoint-then-snap behaviour, just named by
+# finger instead of by joint index. Each of the five is still specific enough (an eef/wrist
+# pose dim would have to coincidentally be named after a finger, not just "hand") to avoid
+# the same false match bare "hand" would risk.
 
 _POSE_AXIS_SUFFIXES = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
 

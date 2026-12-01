@@ -1202,6 +1202,57 @@ def test_smoothness_ignores_dexterous_hand_joint_snap():
     assert "smoothness" in _checks(jump_result)
 
 
+def test_gripper_dims_matches_dexterous_hand_finger_name_dims():
+    # Found on louis-shadow/ur10e_wuji_2_pipette_subset_noarmq_trimmed (a UR10e arm with a
+    # tendon-sensed dexterous hand): its grasp-actuation action dims are named
+    # "hand_thumb_S1".."hand_pinky_S4" (one dim per finger per sensed segment), not
+    # "*_hand_joint_*". gripper_dims matched only "gripper"/"trigger"/"squeeze"/
+    # "hand_joint", so none of these 20 per-finger dims were ever detected.
+    ds = _gripper_snap_dataset()
+    ds.action_names = [
+        "joint_0",
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "hand_thumb_S1",
+        "hand_pinky_S4",
+    ]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [4, 5]
+
+
+def test_smoothness_ignores_dexterous_hand_finger_name_snap():
+    # Same real dataset as above: 3/20 episodes carried spurious "abrupt action jump(s)"
+    # smoothness flags, each flagged frame on a different "hand_<finger>_S1" dim at the very
+    # start of the episode -- a finger closing from its rest pose, not jerkiness. Each
+    # finger's sensed segment sits at a steady setpoint almost the whole episode and snaps
+    # through its own range in a couple of frames during a deliberate grasp, exactly the
+    # already-fixed "*_hand_joint_*" case, just under a per-finger-name convention.
+    ds = _gripper_snap_dataset()
+    ds.action_names = [
+        "joint_0",
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "joint_4",
+        "hand_index_S2",
+    ]
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    snap_result = results[36]
+    assert snap_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(snap_result), snap_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
 def test_gripper_dims_excludes_ee_pose_group_named_with_a_gripper_frame_qualifier():
     # Found on unitreerobotics/G1_Dex1_Hang_Pants: its structured
     # action.left_ee_pose_gripper_base/action.right_ee_pose_gripper_torso sub-features (a
