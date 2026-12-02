@@ -1727,3 +1727,67 @@ def test_nan_in_one_episode_does_not_disable_checks_on_others(make_dataset):
 
     assert "integrity" in _checks(results[0])
     assert "gripper_chatter" in _checks(results[3])
+
+
+def test_gripper_chatter_dims_excludes_vr_trigger_when_an_actuator_dim_exists():
+    # Found on unitreerobotics/G1_Dex1_Arrange_Surgical_Kits: it logs both a VR
+    # controller's "trigger"/"squeeze" command axis and the actual
+    # "left_gripper.gripper_pos"/"right_gripper.gripper_pos" actuator reading side by
+    # side. gripper_dims matches both by name; gripper_chatter_dims (what
+    # check_gripper_chatter actually iterates) should keep only the actuator reading,
+    # since it's the direct evidence of what the gripper did.
+    ds = _gripper_snap_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "gripper"]
+    ds.action_names.append("right_trigger")
+    for ep in ds.episodes:
+        extra = np.zeros((ep.length, 1))
+        ep.action = np.concatenate([ep.action, extra], axis=1)
+        ep.state = np.concatenate([ep.state, extra], axis=1)
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [5, 6]
+    assert ctx.gripper_chatter_dims == [5]
+
+
+def test_gripper_chatter_dims_falls_back_to_the_control_axis_without_an_actuator_dim():
+    # Same as BitRobot/HIW-500-LeRobot: with no literal gripper/hand-joint reading at
+    # all, the VR controller's trigger/squeeze axis is the only gripper-equivalent
+    # signal available, so it must still be used.
+    ds = _gripper_snap_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "left_trigger", "right_squeeze"]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_chatter_dims == ctx.gripper_dims == [4, 5]
+
+
+def test_gripper_chatter_ignores_vr_trigger_noise_but_still_catches_real_chatter(make_dataset):
+    # Found on unitreerobotics/G1_Dex1_Arrange_Surgical_Kits: 16/20 episodes carried a
+    # `gripper_chatter` flag, every single one on the VR controller's
+    # "gripper_controls.left_trigger"/"right_trigger"/"left_squeeze"/"right_squeeze" axes
+    # -- never on "left_gripper.gripper_pos"/"right_gripper.gripper_pos", the actual
+    # actuator position logged right alongside them. Printing the raw values found the
+    # cause: the trigger axis held its commanded extreme (e.g. fully squeezed) but dipped
+    # briefly -- a few frames, never close to the opposite extreme -- several times in a
+    # row, while the matching gripper_pos barely reacted and kept moving smoothly in one
+    # direction the whole time. check_gripper_chatter's hysteresis band only requires
+    # crossing the midpoint, not reaching either real extreme, so those glitches landing
+    # within one second counted as genuine rapid toggling even though the gripper itself
+    # never moved. A dataset's real gripper acting up for real must still be caught.
+    specs = clean_specs()
+    specs[7] = EpisodeSpec(gripper_chatter_at=(100, 115), seed=7)  # real chatter on "gripper"
+    ds = load_dataset(make_dataset(specs))
+    ds.action_names = [*ds.action_names, "right_trigger"]
+    for i, ep in enumerate(ds.episodes):
+        trigger = np.full(ep.length, 10.0)
+        if i == 3:
+            # a handful of brief, partial dips clustered within 1s -- never near 0, the
+            # gripper's own true "closed" extreme
+            for k in range(4):
+                s = 100 + k * 6
+                trigger[s : s + 2] = 3.0
+        trigger_col = trigger[:, None]
+        ep.action = np.concatenate([ep.action, trigger_col], axis=1)
+        ep.state = np.concatenate([ep.state, trigger_col], axis=1)
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    assert "gripper_chatter" not in _checks(results[3]), results[3].flags
+    assert "gripper_chatter" in _checks(results[7])
+    assert all("gripper_chatter" not in _checks(r) for i, r in results.items() if i not in (3, 7))
