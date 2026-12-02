@@ -186,6 +186,8 @@ class DatasetContext:
     idle_speed: float  # speed threshold, scaled units / s
     gripper_dims: list[int] = field(default_factory=list)  # action dims named per
     # _GRIPPER_NAME_KEYWORDS ("*gripper*", or a VR-teleop controller's "*trigger*"/"*squeeze*")
+    gripper_chatter_dims: list[int] = field(default_factory=list)  # subset of gripper_dims
+    # actually used by check_gripper_chatter -- see _gripper_chatter_dims
     sync_dims: tuple[list[int], list[int]] | None = None  # matched (action, state) dim indices
     angular_dims: np.ndarray | None = None  # action dims that wrap as a radian angle in [-pi, pi]
     angular_pairs: list[tuple[int, int]] = field(default_factory=list)  # x/z axis dim pairs of
@@ -228,6 +230,7 @@ class DatasetContext:
             and any(kw in name.lower() for kw in _GRIPPER_NAME_KEYWORDS)
             and not _is_pose_axis_group_member(name, action_names)
         ]
+        gripper_chatter_dims = _gripper_chatter_dims(gripper_dims, action_names)
         a_width = next((e.action.shape[1] for e in ds.episodes if e.action is not None), None)
         s_width = next((e.state.shape[1] for e in ds.episodes if e.state is not None), None)
         sync_dims = _match_sync_dims(ds.action_names, ds.state_names, a_width, s_width)
@@ -243,12 +246,13 @@ class DatasetContext:
         actions = [e.action for e in ds.episodes if e.action is not None and len(e.action) > 1]
         if not actions:
             return cls(
-                ds.fps,
-                None,
-                None,
-                0.0,
-                gripper_dims,
-                sync_dims,
+                fps=ds.fps,
+                action_scale=None,
+                step_p99=None,
+                idle_speed=0.0,
+                gripper_dims=gripper_dims,
+                gripper_chatter_dims=gripper_chatter_dims,
+                sync_dims=sync_dims,
                 sync_corr_baseline=sync_corr_baseline,
                 **video_ctx,
             )
@@ -320,6 +324,7 @@ class DatasetContext:
             step_p99=step_p99,
             idle_speed=idle_speed,
             gripper_dims=gripper_dims,
+            gripper_chatter_dims=gripper_chatter_dims,
             sync_dims=sync_dims,
             angular_dims=angular_dims,
             angular_pairs=angular_pairs,
@@ -518,6 +523,48 @@ _GRIPPER_NAME_KEYWORDS = (
 # finger instead of by joint index. Each of the five is still specific enough (an eef/wrist
 # pose dim would have to coincidentally be named after a finger, not just "hand") to avoid
 # the same false match bare "hand" would risk.
+
+_GRIPPER_CONTROL_KEYWORDS = ("trigger", "squeeze")
+
+
+def _gripper_chatter_dims(gripper_dims: list[int], action_names: list[str]) -> list[int]:
+    """Narrow ``gripper_dims`` to the dims ``check_gripper_chatter`` should actually
+    debounce-count toggles on: a VR-teleop controller's ``*trigger*``/``*squeeze*`` axis
+    is the human's *command* to the gripper, not a reading of the gripper itself, so it's
+    excluded whenever a more direct actuator reading (a literal ``*gripper*`` dim, or a
+    dexterous hand's ``*hand_joint*``/per-finger dim) is also present; a dataset with no
+    such actuator dim at all falls back to every ``gripper_dims`` member, unchanged.
+
+    Found on a real Hub dataset beyond the existing validation set
+    (``unitreerobotics/G1_Dex1_Arrange_Surgical_Kits``, a Unitree G1 humanoid teleoperated
+    via a VR controller, found via ``list_datasets(filter="LeRobot", sort="downloads")``):
+    16/20 episodes carried a `gripper_chatter` flag, every single one on
+    `gripper_controls.left_trigger`/`right_trigger`/`left_squeeze`/`right_squeeze` (the VR
+    controller's own analog axes) -- never on `left_gripper.gripper_pos`/
+    `right_gripper.gripper_pos`, the actual actuator position logged right alongside them
+    in the same dataset. Printing the raw values around every flagged window found the
+    cause: the trigger/squeeze axis dips from its held extreme to partway across its range
+    for a handful of frames, then snaps straight back, while the matching `gripper_pos`
+    barely reacts and keeps gliding smoothly in a single direction the whole time -- a
+    transmission glitch or the operator's finger trembling on the control, not a second
+    deliberate open/close. `check_gripper_chatter`'s hysteresis band only requires crossing
+    the midpoint, not reaching either real extreme, so a handful of these glitches landing
+    within one second counted as genuine rapid toggling even though the gripper itself
+    never moved. The actuator's own position is strictly more authoritative evidence of
+    what the gripper actually did, so it's preferred outright rather than merged with the
+    noisier command axis. Matched on the dotted name's *last* segment, not the whole name,
+    so a group prefix that happens to contain "gripper" (e.g. this very dataset's
+    ``gripper_controls.left_trigger``) doesn't itself count as an actuator reading.
+    """
+    actuator_dims = [
+        i
+        for i in gripper_dims
+        if not any(
+            kw in action_names[i].rsplit(".", 1)[-1].lower() for kw in _GRIPPER_CONTROL_KEYWORDS
+        )
+    ]
+    return actuator_dims or gripper_dims
+
 
 _POSE_AXIS_SUFFIXES = frozenset({"x", "y", "z", "roll", "pitch", "yaw"})
 
@@ -1644,11 +1691,19 @@ def check_gripper_chatter(
 ) -> None:
     """Rapid open/close toggling on a gripper dim: an anxious-squeeze teleop artifact, not
     a deliberate grasp. Gripper dims are found by feature name (``names`` in
-    ``meta/info.json``); datasets without feature names skip this check."""
-    if not ctx.gripper_dims or ep.action is None or ctx.action_scale is None or ep.length < 5:
+    ``meta/info.json``); datasets without feature names skip this check. A VR-controller
+    trigger/squeeze command axis is excluded when the dataset also logs the actual
+    actuator position (see ``_gripper_chatter_dims``), since the command axis's own
+    transmission noise doesn't reflect what the gripper actually did."""
+    if (
+        not ctx.gripper_chatter_dims
+        or ep.action is None
+        or ctx.action_scale is None
+        or ep.length < 5
+    ):
         return
     worst_count, worst_dim = 0, None
-    for dim in ctx.gripper_dims:
+    for dim in ctx.gripper_chatter_dims:
         pos = ep.action[:, dim]
         scale = ctx.action_scale[dim]
         span = float(pos.max() - pos.min())
