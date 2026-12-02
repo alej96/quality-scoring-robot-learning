@@ -1624,6 +1624,68 @@ Work top-down through **Next up**. Each item should ship in one focused session
       and flag counts exactly (98.2/smoothness x1+gripper_chatter x1, 74.2/smoothness
       x23+gripper_chatter x6, 92.9/idle only), confirming this only adds a match for the
       new per-finger-name convention and is a no-op everywhere else.
+- [x] **Fix `check_gripper_chatter` flagging a VR controller's trigger/squeeze command
+      axis as rapid toggling when the actual gripper it drives never reacted.** Found by
+      running `demoqc score` against a real Hub dataset beyond the existing validation set
+      (`unitreerobotics/G1_Dex1_Arrange_Surgical_Kits`, a Unitree G1 humanoid teleoperated
+      via a VR controller, found via `list_datasets(filter="LeRobot", sort="downloads")`):
+      16/20 episodes carried a `gripper_chatter` flag (mean score 77.2, 8/20 below 70),
+      every single one on `gripper_controls.left_trigger`/`right_trigger`/`left_squeeze`/
+      `right_squeeze` -- never on `left_gripper.gripper_pos`/`right_gripper.gripper_pos`,
+      the actual actuator position this dataset logs right alongside them. Printing the
+      raw values around every flagged window found the cause: the trigger/squeeze axis
+      snaps to a held extreme (e.g. fully squeezed) almost instantly, then dips for a
+      handful of frames -- never close to the opposite extreme -- and snaps straight back,
+      several times in a row, while the matching `gripper_pos` barely reacted and kept
+      gliding smoothly in a single direction the whole time (confirmed directly: at one
+      flagged window, `left_trigger` dipped 10.0 -> 2.78 -> 10.0 over 5 frames while
+      `gripper_pos` moved by under 1.6 of its 4.5 range). `_hysteresis_state`'s debounce
+      band is a fixed 15% of the dim's own episode range either side of the midpoint, so it
+      only requires crossing partway toward an extreme, not reaching it -- a transmission
+      glitch or the operator's finger trembling on the control, not a second deliberate
+      open/close, registered as a full toggle. The actuator's own position is strictly
+      more authoritative evidence of what the gripper actually did, so it should be
+      preferred outright rather than merged with the noisier command axis whenever both
+      are present. Fixed by adding `checks._gripper_chatter_dims`, called from
+      `DatasetContext.build` right after `gripper_dims` itself: it excludes every
+      `"trigger"`/`"squeeze"`-matched dim (matched on the dotted name's *last* segment, so
+      a group prefix that happens to contain "gripper", like this very dataset's
+      `gripper_controls.left_trigger`, doesn't itself count as an actuator reading) when
+      any other `_GRIPPER_NAME_KEYWORDS` match (a literal gripper, or a dexterous hand's
+      per-finger reading) is also present, falling back to every `gripper_dims` member
+      when there's no such actuator dim at all (e.g. `BitRobot/HIW-500-LeRobot`, where the
+      VR axis is the *only* gripper-equivalent signal, unchanged from before this fix). The
+      new `gripper_chatter_dims` field is used only by `check_gripper_chatter`;
+      `_exclude_gripper_dims` (smoothness) keeps using the full `gripper_dims` set, since
+      excluding a noisy command axis from jump detection too is still correct regardless of
+      which dim is authoritative. New
+      `tests/test_checks.py::test_gripper_chatter_dims_excludes_vr_trigger_when_an_actuator_dim_exists`
+      and `test_gripper_chatter_dims_falls_back_to_the_control_axis_without_an_actuator_dim`
+      (both assert `DatasetContext.build(...).gripper_chatter_dims` directly) and
+      `test_gripper_chatter_ignores_vr_trigger_noise_but_still_catches_real_chatter` (the
+      full false-positive reproduction: a synthetic trigger dim dips 10.0 -> 3.0 four times
+      within 1s alongside an undisturbed "gripper" actuator dim on one episode, a genuine
+      chatter injected directly on the actuator dim via the existing `gripper_chatter_at`
+      fixture on another) all fail without this change (confirmed directly -- the dim-match
+      tests raise `AttributeError: 'DatasetContext' object has no attribute
+      'gripper_chatter_dims'`, and the full reproduction asserts the trigger-noise episode
+      is clean and instead gets `'gripper toggled 8x within 1.0s (dim 6)'`, reproducing the
+      real dataset's false positive exactly; the genuine-chatter episode is unaffected
+      either way). Validated on the real dataset: `demoqc score
+      unitreerobotics/G1_Dex1_Arrange_Surgical_Kits --max-episodes 20` went from mean 77.2
+      (8/20 below 70, `gripper_chatter` x16) to mean 86.8 (0/20 below 70, 0
+      `gripper_chatter` flags) -- the real `smoothness` x19 flags on arm/torso joints are
+      unaffected, confirming this only removes the one flag that was never a real
+      per-episode defect. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) at their full
+      episode counts and got byte-identical mean scores and flag counts to every prior Log
+      entry (97.1 / 92.9 / 92.2 / 99.2 / 95.2), plus `BitRobot/HIW-500-LeRobot` (the
+      trigger-only fallback case) reproduced its existing validated mean score and flag
+      counts exactly (74.2, `smoothness` x23 + `gripper_chatter` x6), confirming the
+      fallback path is unchanged and this is a no-op whenever a dataset has no actuator
+      dim alongside a trigger/squeeze one. Also ran `pytest -m network`: all network tests
+      pass.
 
 ## Needs the owner
 
@@ -2555,3 +2617,8 @@ Work top-down through **Next up**. Each item should ship in one focused session
   gripper-equivalent dims they are -- found on
   `louis-shadow/ur10e_wuji_2_pipette_subset_noarmq_trimmed` (mean 99.2, `smoothness` x3 ->
   100.0, 0 flags). See the "Next up" entry for the full root cause and validation details.
+- 2026-12-02: Fixed `check_gripper_chatter` flagging a VR controller's trigger/squeeze
+  command axis as rapid toggling when the actual gripper it drives never reacted -- found
+  on `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits` (mean 77.2, 8/20 below 70,
+  `gripper_chatter` x16 -> mean 86.8, 0/20 below 70, 0 `gripper_chatter` flags). See the
+  "Next up" entry for the full root cause and validation details.
