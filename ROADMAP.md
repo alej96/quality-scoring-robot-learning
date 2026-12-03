@@ -9,6 +9,62 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a dexterous hand's grasp snap as an abrupt action
+      jump under three more naming conventions.** Found by running `demoqc score` against
+      real Hub datasets beyond the existing validation set
+      (`unitreerobotics/G1_WBT_Brainco_Pickup_Pillow` and `n1robotics/G1_Brainco_StackCups_Dataset`,
+      both Unitree G1 humanoids with a BrainCo dexterous hand, found via
+      `list_datasets(filter="LeRobot", sort="downloads")`): 19/20 episodes of each carried a
+      spurious `smoothness` "abrupt action jump(s)" flag (mean 83.2 and 93.8, 1/20 below 70
+      on the first). Per-dim inspection of every flagged frame found two more real-world
+      per-finger naming conventions beyond the three `_GRIPPER_NAME_KEYWORDS` already
+      covers (`hand_joint`, `hand_<finger>`, `trigger`/`squeeze`): `G1_WBT_Brainco_Pickup_Pillow`
+      drives its hand via bare `hand_cmd.finger_0`..`finger_11` (no `hand_` prefix on the
+      finger word itself) and a vendor-specific `left_fig6d`/`right_fig6d` 6-DOF hand-pose
+      group (`thumb_oc`/`thumb_lat`/`index`/`middle`/`ring`/`little`, no `hand_` prefix on
+      the group either); `n1robotics/G1_Brainco_StackCups_Dataset` uses the exact
+      `hand_thumb`/`hand_index`/etc. convention already covered, but in CamelCase with no
+      underscore at all (`kLeftHandThumb`, `kRightHandIndex`, ...), so the existing
+      underscore-assuming keywords never matched it either way. Each dim sits at a steady
+      setpoint almost the whole episode and snaps through its own range in 1-3 frames
+      during a deliberate grasp/release, exactly the already-fixed gripper/dexterous-hand
+      pattern, just invisible to the name match. Fixed by adding `"finger"` and `"fig6d"`
+      to `_GRIPPER_NAME_KEYWORDS` (matching the `fig6d` group prefix directly, rather than
+      its bare `index`/`middle`/`ring` suffixes, which are too generic to search for safely
+      on their own), and by folding both the keyword and the dim name through a new
+      `_fold_name_separators` helper (lowercase, underscores stripped) before comparing, so
+      every existing underscore-separated keyword also matches the same words written in
+      CamelCase. Confirmed safe: none of the nine keywords contains an underscore to begin
+      with, and stripping underscores from the name side can only make an existing
+      substring match more permissive about separator style, never introduce a match where
+      the words themselves didn't already appear together. New
+      `tests/test_checks.py::test_gripper_dims_matches_generic_finger_command_names`,
+      `test_gripper_dims_matches_fig6d_hand_pose_names`,
+      `test_gripper_dims_matches_camelcase_hand_finger_names` (direct `gripper_dims`
+      assertions) and `test_smoothness_ignores_finger_command_snap`,
+      `test_smoothness_ignores_fig6d_hand_pose_snap`,
+      `test_smoothness_ignores_camelcase_hand_finger_snap` (full false-positive
+      reproductions, reusing the existing `_gripper_snap_dataset` fixture with its gripper
+      dim renamed) all fail without this change (confirmed via `git stash` on just
+      `src/demoqc/checks.py` -- each `gripper_dims` test gets `[]` instead of `[4, 5]`, and
+      each smoothness test asserts a snap episode's `jumps == 0` and gets `1` instead,
+      reproducing the real datasets' false positives exactly). Validated on the real
+      datasets: `demoqc score unitreerobotics/G1_WBT_Brainco_Pickup_Pillow --max-episodes 20`
+      went from mean 83.2 (`smoothness` x22, 1/20 below 70) to mean 93.2 (`smoothness` x10,
+      1/20 below 70) -- every remaining flag is on a real arm-joint or base-pose dim
+      (confirmed by re-inspecting the flagged dims directly), none on a hand/finger dim;
+      `demoqc score n1robotics/G1_Brainco_StackCups_Dataset --max-episodes 20` went from
+      mean 93.8 (`smoothness` x19, same 19 episodes) to mean 94.5 (`smoothness` still x19,
+      but with the hand-finger jump removed from each episode's count, leaving only the
+      genuine arm-joint jump that rides alongside it in every one). Re-ran the full existing
+      validation set (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and every other
+      real dataset from the gripper/dexterous-hand-naming fix series (`BitRobot/HIW-500-LeRobot`,
+      `allenai/MolmoAct2-BimanualYAM-Dataset`, `zekaiwang/trex_dataset --max-episodes 50`) and
+      got byte-identical mean scores and flag counts to every prior Log entry on all eight
+      (97.1 / 92.9 / 92.2 / 99.2 / 95.2 / 74.2 / 92.9 / 97.3), confirming this is a no-op
+      whenever a dataset has no dim named with either new keyword and no CamelCase variant
+      of an existing one. Also ran `pytest -m network`: all network tests pass.
 - [x] **Fix `check_camera` flagging a camera that's never populated as a per-episode
       disconnection on every single episode.** Found by running `demoqc score` against a
       real Hub dataset beyond the existing validation set
@@ -2622,3 +2678,10 @@ Work top-down through **Next up**. Each item should ship in one focused session
   on `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits` (mean 77.2, 8/20 below 70,
   `gripper_chatter` x16 -> mean 86.8, 0/20 below 70, 0 `gripper_chatter` flags). See the
   "Next up" entry for the full root cause and validation details.
+- 2026-12-03: Fixed `check_smoothness` flagging a dexterous hand's grasp snap as an abrupt
+  action jump under three more naming conventions (bare `finger_N` commands, a vendor
+  `fig6d` 6-DOF hand-pose group, and CamelCase per-finger names) -- found on
+  `unitreerobotics/G1_WBT_Brainco_Pickup_Pillow` (mean 83.2, `smoothness` x22 -> mean 93.2,
+  `smoothness` x10) and `n1robotics/G1_Brainco_StackCups_Dataset` (mean 93.8 -> 94.5, same
+  19 episodes but with the false-positive hand jump removed from each). See the "Next up"
+  entry for the full root cause and validation details.
