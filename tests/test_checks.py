@@ -1301,6 +1301,130 @@ def test_smoothness_detects_a_jump_on_an_ee_pose_dim_named_with_a_gripper_frame_
         assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
 
 
+def test_gripper_dims_matches_generic_finger_command_names():
+    # Found on unitreerobotics/G1_WBT_Brainco_Pickup_Pillow (a Unitree G1 with a BrainCo
+    # dexterous hand): its grasp-actuation action dims are named "hand_cmd.finger_0"..
+    # "finger_11" -- a bare "finger_<N>" command under a "hand_cmd" group prefix, not
+    # "*_hand_joint_*" or "hand_<fingername>". gripper_dims matched none of the existing
+    # keywords, so none of these 12 per-finger dims were ever detected.
+    ds = _gripper_snap_dataset()
+    ds.action_names = [
+        "joint_0",
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "hand_cmd.finger_0",
+        "hand_cmd.finger_11",
+    ]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [4, 5]
+
+
+def test_gripper_dims_matches_fig6d_hand_pose_names():
+    # Same real dataset as above: it also logs a vendor-specific 6-DOF hand-pose
+    # representation under "left_fig6d"/"right_fig6d", with per-dim suffixes "thumb_oc",
+    # "thumb_lat", "index", "middle", "ring" and "little" -- none of which contain "hand_"
+    # at all, so none of the five "hand_<finger>" keywords match either.
+    ds = _gripper_snap_dataset()
+    ds.action_names = [
+        "joint_0",
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "right_fig6d.thumb_oc",
+        "right_fig6d.little",
+    ]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [4, 5]
+
+
+def test_smoothness_ignores_finger_command_snap():
+    # Same real dataset as above: 19/20 episodes carried spurious "abrupt action jump(s)"
+    # flags (mean score 83.2), every flagged frame on a "hand_cmd.finger_*" or "*_fig6d.*"
+    # dim -- each sits at a steady setpoint almost the whole episode and snaps through its
+    # own range in 1-3 frames during a deliberate grasp/release, exactly the already-fixed
+    # dexterous-hand cases above, just under two more naming conventions.
+    ds = _gripper_snap_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "hand_cmd.finger_3"]
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    snap_result = results[36]
+    assert snap_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(snap_result), snap_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
+def test_smoothness_ignores_fig6d_hand_pose_snap():
+    # Same real dataset and finding as above, for the other new naming convention.
+    ds = _gripper_snap_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "right_fig6d.middle"]
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    snap_result = results[36]
+    assert snap_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(snap_result), snap_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
+def test_gripper_dims_matches_camelcase_hand_finger_names():
+    # Found on n1robotics/G1_Brainco_StackCups_Dataset (a Unitree G1 with a BrainCo
+    # dexterous hand): its grasp-actuation action dims are named "kLeftHandThumb",
+    # "kLeftHandThumbAux", "kLeftHandIndex", "kLeftHandMiddle", "kLeftHandRing",
+    # "kLeftHandPinky" (and the same for "kRight") -- the same per-finger-name convention
+    # "hand_thumb"/"hand_index"/etc. already cover, but in CamelCase with no underscore, so
+    # a plain "kw in name.lower()" search never matched any of these 12 dims.
+    ds = _gripper_snap_dataset()
+    ds.action_names = [
+        "joint_0",
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "kLeftHandThumb",
+        "kRightHandPinky",
+    ]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [4, 5]
+
+
+def test_smoothness_ignores_camelcase_hand_finger_snap():
+    # Same real dataset and finding as above: 19/20 episodes carried spurious "abrupt
+    # action jump(s)" flags, each a mix of genuine arm-joint jumps and one of these
+    # CamelCase hand-finger dims riding alongside (confirmed by printing the flagged
+    # dim/frame directly).
+    ds = _gripper_snap_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "kLeftHandIndex"]
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    snap_result = results[36]
+    assert snap_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(snap_result), snap_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
 def test_stale_state(make_dataset):
     specs = clean_specs()
     specs[7] = EpisodeSpec(stale_state_from=(60, 150), seed=7)

@@ -227,7 +227,10 @@ class DatasetContext:
             i
             for i, name in enumerate(action_names)
             if name
-            and any(kw in name.lower() for kw in _GRIPPER_NAME_KEYWORDS)
+            and any(
+                _fold_name_separators(kw) in _fold_name_separators(name)
+                for kw in _GRIPPER_NAME_KEYWORDS
+            )
             and not _is_pose_axis_group_member(name, action_names)
         ]
         gripper_chatter_dims = _gripper_chatter_dims(gripper_dims, action_names)
@@ -506,6 +509,8 @@ _GRIPPER_NAME_KEYWORDS = (
     "hand_middle",
     "hand_ring",
     "hand_pinky",
+    "finger",
+    "fig6d",
 )
 # "trigger"/"squeeze" cover VR-controller teleop naming (e.g. a Quest-style controller's
 # index-trigger/grip-squeeze axis driving a humanoid hand's open/close), the same
@@ -523,6 +528,42 @@ _GRIPPER_NAME_KEYWORDS = (
 # finger instead of by joint index. Each of the five is still specific enough (an eef/wrist
 # pose dim would have to coincidentally be named after a finger, not just "hand") to avoid
 # the same false match bare "hand" would risk.
+# "finger" and "fig6d" cover a third dexterous-hand naming convention (e.g. Unitree G1
+# BrainCo-hand datasets): bare "hand_cmd.finger_0".."finger_11" per-actuator commands (no
+# "hand_" prefix on the finger word itself, so none of the five "hand_<finger>" keywords
+# above match), and a vendor-specific "left_fig6d"/"right_fig6d" 6-DOF hand representation
+# whose six per-dim suffixes ("thumb_oc", "thumb_lat", "index", "middle", "ring", "little")
+# share that prefix rather than a "hand_"/"hand_joint" one. Matching the "fig6d" group
+# prefix directly (rather than the bare finger-name suffixes "index"/"middle"/"ring", which
+# are too generic to search for safely on their own) catches all six of its members without
+# risking an unrelated dim that happens to be named "index" or "middle" for some other
+# reason.
+
+
+def _fold_name_separators(name: str) -> str:
+    """Lowercase with underscores removed, so a keyword like "hand_thumb" matches that
+    same per-finger dim regardless of whether a dataset names it with underscores
+    ("hand_thumb_S1") or CamelCase with none at all ("kLeftHandThumb").
+
+    Found on a real Hub dataset beyond the existing validation set
+    (``n1robotics/G1_Brainco_StackCups_Dataset``, a Unitree G1 with a BrainCo dexterous
+    hand, found via ``list_datasets(filter="LeRobot", sort="downloads")``): its
+    grasp-actuation action dims are named ``kLeftHandThumb``/``kLeftHandThumbAux``/
+    ``kLeftHandIndex``/``kLeftHandMiddle``/``kLeftHandRing``/``kLeftHandPinky`` (and the
+    same for ``kRight``) -- the exact same per-finger-name convention
+    ``_GRIPPER_NAME_KEYWORDS``'s ``"hand_thumb"``/``"hand_index"``/etc. already cover, just
+    without the underscore the keywords assume, so a plain ``kw in name.lower()`` search
+    never matched any of these 12 dims. 19/20 episodes carried a spurious "abrupt action
+    jump(s)" smoothness flag, each one a mix of genuine arm-joint jumps and one of these
+    hand dims riding alongside -- confirmed by printing the flagged dim/frame directly.
+    Folding both sides the same way is safe for every other keyword too: none of
+    "gripper"/"trigger"/"squeeze"/"finger"/"fig6d" contains an underscore to begin with,
+    and the name side losing its underscores can only ever make an existing match *more*
+    permissive about separator style, never introduce a match where the words themselves
+    (ignoring how they're punctuated) didn't already appear together.
+    """
+    return name.lower().replace("_", "")
+
 
 _GRIPPER_CONTROL_KEYWORDS = ("trigger", "squeeze")
 
@@ -641,6 +682,17 @@ def _exclude_gripper_dims(step_p99: np.ndarray, gripper_dims: list[int]) -> np.n
     steady setpoint for most of an episode and snap through their own range in 1-2 frames
     during a grasp/release, same as a literal gripper dim -- 5/10 episodes carried spurious
     "abrupt action jump(s)" flags, every flagged frame on a ``*_hand_joint_*`` dim.
+
+    And again on a third dexterous-hand naming convention: found on
+    ``unitreerobotics/G1_WBT_Brainco_Pickup_Pillow`` (a Unitree G1 with a BrainCo
+    dexterous hand), whose ``hand_cmd.finger_0``..``finger_11`` actuator commands and
+    ``left/right_fig6d.thumb_oc``/``thumb_lat``/``index``/``middle``/``ring``/``little``
+    6-DOF hand-pose dims each sit at a steady setpoint and snap through their own range in
+    1-3 frames during a grasp/release, same as the other two dexterous-hand cases above --
+    19/20 episodes carried spurious "abrupt action jump(s)" flags (mean score 83.2), every
+    flagged frame on one of these two dim groups (confirmed by printing the flagged
+    dim/frame directly) -- never on any arm joint or leg joint dim. See
+    ``_GRIPPER_NAME_KEYWORDS``.
     """
     if not gripper_dims:
         return step_p99
