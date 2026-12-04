@@ -697,6 +697,121 @@ def test_smoothness_bridges_short_gaps_in_a_sustained_ramp():
         assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
 
 
+def _scripted_start_transient_dataset() -> Dataset:
+    """A synthetic dataset with two normal, actively-moving action dims where one of them
+    also gets an identical, large excess step in its first two frames of literally every
+    episode -- a scripted/simulated controller resetting to the same fixed pose before
+    each recording and snapping to the task's actual start pose, not an individual demo's
+    jerky start.
+
+    Found on real Hub datasets (``lerobot/aloha_sim_insertion_scripted``,
+    ``lerobot/aloha_sim_transfer_cube_scripted``): 15/15 episodes of each carried an
+    identical "1 abrupt action jump(s)" `smoothness` flag (mean score 91.4 and 95.0),
+    always at step-index 0-2 of the episode, on the bimanual arms' shoulder/wrist joints --
+    confirmed directly that the flagged steps are nearly byte-identical across every
+    episode (e.g. ``left_shoulder``'s first three steps: -0.362, -0.481/-0.482,
+    -0.272..-0.275 on all 15 episodes). The matching "_human" (teleoperated) release of the
+    same two tasks has no such pattern and scores cleanly, confirming this is specific to a
+    scripted/replayed episode's deterministic reset, not an inherent property of the task.
+
+    300 frames/episode (not the usual 90) keeps the jump's own 2 frames well under 1% of
+    the dataset's total steps, so the dataset-wide 99th-percentile step used as the
+    spike/jump threshold reflects only ordinary motion, not the jump itself (see
+    ``_exclude_gripper_dims`` for the same concern on a sparser, name-matched case).
+    """
+    n = 300
+    t = np.arange(n)
+    n_clean = 20
+
+    def active_dims(idx: int) -> np.ndarray:
+        d0 = 5.0 * np.sin(2 * np.pi * t / n + 0.05 * idx)
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        return np.stack([d0, d1], axis=1)
+
+    def with_start_jump(act: np.ndarray) -> np.ndarray:
+        act = act.copy()
+        act[0, 1] -= 4.0
+        act[1, 1] -= 2.0
+        return act
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    clean = [episode(i, with_start_jump(active_dims(i))) for i in range(n_clean)]
+
+    # the same start transient, plus a genuine, unrelated jump well after the episode has
+    # settled into its own task -- must still be caught
+    extra = with_start_jump(active_dims(n_clean))
+    extra[150:, 1] += 3.0
+    extra_ep = episode(n_clean, extra)
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, extra_ep],
+    )
+
+
+def test_smoothness_ignores_a_dataset_wide_scripted_start_transient():
+    results = {r.episode_index: r for r in evaluate(_scripted_start_transient_dataset())}
+
+    for i in range(20):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+    # a genuine jump well after the episode has settled is still flagged
+    extra_result = results[20]
+    assert extra_result.metrics["jumps"] == 1
+
+
+def _partial_start_transient_dataset() -> Dataset:
+    """Same early jump as ``_scripted_start_transient_dataset``, but on only half the
+    dataset's episodes -- well under ``start_transient_min_frac`` -- so it must not be
+    treated as a dataset-wide scripted-reset transient. A real teleop dataset where a
+    recording genuinely starts mid-motion on just some episodes must still flag those.
+    """
+    n = 300
+    t = np.arange(n)
+    n_total = 20
+
+    def active_dims(idx: int) -> np.ndarray:
+        d0 = 5.0 * np.sin(2 * np.pi * t / n + 0.05 * idx)
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        return np.stack([d0, d1], axis=1)
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    episodes = []
+    for i in range(n_total):
+        act = active_dims(i)
+        if i % 2 == 0:
+            act = act.copy()
+            act[0, 1] -= 4.0
+            act[1, 1] -= 2.0
+        episodes.append(episode(i, act))
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=episodes,
+    )
+
+
+def test_smoothness_keeps_an_inconsistent_start_jump_flagged():
+    results = {r.episode_index: r for r in evaluate(_partial_start_transient_dataset())}
+
+    # only half the episodes have the early jump -- well under start_transient_min_frac --
+    # so each one that has it must still be flagged
+    for i in range(0, 20, 2):
+        assert results[i].metrics["jumps"] == 1, (i, results[i].metrics)
+    for i in range(1, 20, 2):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+
 def _noise_dominated_dim_dataset() -> Dataset:
     """A synthetic dataset with five normal, actively-moving joint dims plus one dim that
     sits almost frozen for the whole dataset (like a torso/neck joint the task never
