@@ -9,6 +9,81 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a scripted/simulated policy's identical episode-
+      start settling motion as an abrupt action jump, on every episode of the dataset.**
+      Found by scanning real Hub datasets beyond the existing validation set (`list_datasets
+      (filter="LeRobot", sort="downloads")`, then `demoqc score --max-episodes 20` on each):
+      `lerobot/aloha_sim_insertion_scripted` and `lerobot/aloha_sim_transfer_cube_scripted`
+      (ALOHA bimanual sim tasks recorded from a scripted policy, not a human teleoperator)
+      carried a `smoothness` "1 abrupt action jump(s)" flag on 15/15 episodes of each (mean
+      91.4 and 95.0), on datasets whose other checks looked clean. Per-dim inspection of the
+      flagged frames found the cause: every episode's `left_shoulder`/`right_shoulder` (and,
+      one frame later, `left_wrist_angle`/`right_wrist_angle`) step through nearly the exact
+      same sequence of values in the first 2-3 frames of literally every episode (confirmed
+      directly: `left_shoulder`'s first three raw steps are -0.362, -0.481/-0.482,
+      -0.272..-0.275 on all 15 episodes of `aloha_sim_insertion_scripted`) -- the scripted
+      MuJoCo policy resets to the same fixed pose before every recording and snaps to the
+      task's actual start pose in the first couple of frames, a property of the *scripted
+      controller*, not of any individual demo. The matching "_human" (teleoperated) release
+      of the same two tasks (`lerobot/aloha_sim_insertion_human`,
+      `lerobot/aloha_sim_transfer_cube_human`) has no such pattern and scores a clean 100.0,
+      confirming this is specific to a scripted/replayed episode's deterministic reset, not
+      an inherent property of either task. `check_smoothness`'s per-dim percentile baseline
+      has no notion of *where in the episode* a step falls, so an identical, deterministic
+      start-of-episode transient looks exactly like a genuine jump on every single episode --
+      the same "dataset-wide, not per-episode" signature behind every prior false-positive
+      fix in this file, just triggered by a scripted recorder's reset instead of an unusual
+      dim name or representation. Fixed by adding
+      `checks._dataset_wide_start_transient_dims`, called from `DatasetContext.build` right
+      after `step_p99` is finalized: a dim counts as a dataset-wide start transient only if
+      its step is "big" (exceeds `spike_factor * step_p99`) somewhere in the first
+      `start_transient_window_frames` (5) frames of at least `start_transient_min_frac` (0.9)
+      of the dataset's episodes -- the one span every episode can be compared at regardless
+      of its own length, since episode lengths otherwise differ by a few frames. Unlike the
+      gripper/noise-dominated-dim exclusions, this doesn't exclude the dim outright: 
+      `checks._suppress_start_transient` clears only the flagged frames inside that leading
+      window, in `check_smoothness`, so a real jump on the same dim later in the episode (or
+      an episode that genuinely starts mid-motion on just a few episodes of an otherwise
+      normal dataset) is still caught. New
+      `tests/test_checks.py::test_smoothness_ignores_a_dataset_wide_scripted_start_transient`
+      (20 clean episodes with an identical, deterministic 2-frame start excess on one of two
+      actively-moving dims, one more episode with the same start transient plus a genuine,
+      unrelated jump later in the episode) and
+      `test_smoothness_keeps_an_inconsistent_start_jump_flagged` (the same early jump on only
+      half the episodes, well under `start_transient_min_frac`, so every episode that has it
+      must still flag) both exercise the new code directly; the first fails without this
+      change (confirmed via `git stash` on just `src/demoqc/checks.py` -- every "clean"
+      episode asserts `1 == 0` on `jumps`, reproducing the real datasets' false positive
+      exactly), the second locks in the "don't swallow a real one-off defect" safety net.
+      Validated on the real datasets: `demoqc score lerobot/aloha_sim_insertion_scripted`
+      went from mean 91.4 (`smoothness` x15, `idle` x15) to mean 96.5 (`idle` x15 only --
+      genuine, real trimmable idle at the end of a successful insertion, correctly still
+      flagged) over its full 50 episodes; `demoqc score
+      lerobot/aloha_sim_transfer_cube_scripted` went from mean 95.0 (`smoothness` x15) to
+      100.0 (0 flags). A third real dataset already in the validation set,
+      `lerobot/aloha_static_battery` (human teleoperated, 49 episodes), also improved as a
+      side effect: its 46/49-episode `smoothness` flag (tracked since the 2026-11-16
+      sustained-ramp fix, never resolved because this dataset's `meta/info.json` has no
+      per-dim feature names at all -- just `motor_0`..`motor_13` -- so no name-based gripper
+      exclusion could ever reach it) turned out, on inspection, to be entirely this same
+      episode-start settling signature on one dim (confirmed directly: every one of its 49
+      episodes' flagged frames falls within the first 5 steps, and the dim's own range for
+      any single episode is tiny, ~0.016, consistent with a gripper actuator settling into
+      its grip right as teleop recording starts, not real task motion); `demoqc score
+      lerobot/aloha_static_battery` went from mean 95.0 (`smoothness` x46, `sync` x1) to 99.7
+      (`sync` x1 only). Re-ran the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`, `shylee/so100_cube`,
+      `jccj/so100_block_in_cup`) and every other real dataset from the smoothness-fix series
+      (`zekaiwang/trex_dataset`, `BitRobot/HIW-500-LeRobot`,
+      `allenai/MolmoAct2-BimanualYAM-Dataset`, `lerobot/aloha_static_cups_open`,
+      `RoboCOIN/Galbot_G1_load_floor_trash_3`, `RoboCOIN/AI2_Alphabot_2_insert_water_pipe`)
+      via `git stash` before/after for an exact apples-to-apples diff, plus ~25 more
+      datasets turned up by the Hub scan (`lerobot/FineART`, `lerobot/high_quality_folding`,
+      `IPEC-COMMUNITY/furniture_bench_dataset_lerobot`, `lerobot/xarm_lift_medium`,
+      `lerobot/xarm_push_medium`, `RoboCOIN/Galbot_G1_use_dryer`, and others): byte-identical
+      mean scores and flag counts on every one of them, confirming this is a no-op whenever
+      a dataset has no dim with a big step in the first 5 frames of 90%+ of its episodes.
+      Also ran `pytest -m network`: all network tests pass.
 - [x] **Fix `check_smoothness` flagging a dexterous hand's grasp snap as an abrupt action
       jump under three more naming conventions.** Found by running `demoqc score` against
       real Hub datasets beyond the existing validation set
@@ -2685,3 +2760,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   `smoothness` x10) and `n1robotics/G1_Brainco_StackCups_Dataset` (mean 93.8 -> 94.5, same
   19 episodes but with the false-positive hand jump removed from each). See the "Next up"
   entry for the full root cause and validation details.
+- 2026-12-04: Fixed `check_smoothness` flagging a scripted/simulated policy's identical
+  episode-start settling motion as an abrupt action jump on every single episode of the
+  dataset -- found on `lerobot/aloha_sim_insertion_scripted` (mean 91.4, `smoothness` x15
+  -> mean 96.5, 0 `smoothness` flags) and `lerobot/aloha_sim_transfer_cube_scripted` (mean
+  95.0, `smoothness` x15 -> 100.0, 0 flags). Also resolved a long-standing residual on
+  `lerobot/aloha_static_battery` (46/49 episodes, open since the 2026-11-16 sustained-ramp
+  fix, unreachable by any name-based gripper exclusion since this dataset has no per-dim
+  feature names at all): mean 95.0, `smoothness` x46 -> 99.7, 0 `smoothness` flags. See the
+  "Next up" entry for the full root cause and validation details.
