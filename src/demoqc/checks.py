@@ -89,6 +89,12 @@ class Config:
     smoothness_ramp_gap_frames: int = 10  # bridge a same-direction gap of up to this many
     # frames between two big-step frames on the same dim before counting runs -- frame-to-
     # frame noise mid-ramp shouldn't split one continuous motion into many "jumps"
+    start_transient_window_frames: int = 5  # a dim's step in the first N frames of the
+    # episode -- the one span every episode can be compared at regardless of its own
+    # length -- counts as a dataset-wide scripted-reset transient, not a per-episode
+    # defect, once it's "big" there in at least start_transient_min_frac of the episodes
+    start_transient_min_frac: float = 0.9  # see start_transient_window_frames; see also
+    # _dataset_wide_start_transient_dims
     quaternion_norm_tol: float = 0.05  # a candidate group of 4 action dims (by feature name)
     # is only trusted as a real unit quaternion if its dataset-wide sum-of-squares stays
     # within this of 1.0 -- rejects a false grouping from naming coincidence alone
@@ -201,6 +207,10 @@ class DatasetContext:
     rotation_vector_groups: list[tuple[int, int, int]] = field(default_factory=list)  # groups
     # of 3 action dims (x, y, z) that together form an axis-angle rotation vector, whose sign
     # can flip outright at the theta=pi singularity -- see _rotation_vector_groups
+    start_transient_dims: np.ndarray | None = None  # action dims whose very first step is
+    # "big" in nearly every episode of the dataset -- a scripted/simulated policy resetting
+    # to the same pose before each recording, not an individual demo's jerky start -- see
+    # _dataset_wide_start_transient_dims
     stale_state_baseline: float = 0.0  # dataset's own median per-episode stale-state fraction;
     # some robots (e.g. a humanoid whose chassis/arm state publishes slower than the logging
     # fps) hold observation.state for a frame or two on every episode as a hardware artifact,
@@ -275,9 +285,8 @@ class DatasetContext:
         rotation_vector_groups = _rotation_vector_groups(ds.action_names, allA, cfg)
         quaternion_groups = _quaternion_action_groups(ds.action_names, allA, cfg)
         corrected_actions = [_correct_quaternion_signs(a, quaternion_groups) for a in actions]
-        steps = np.concatenate(
-            [np.abs(_angular_diff(a, angular_dims)) / scale for a in corrected_actions]
-        )
+        step_arrays = [np.abs(_angular_diff(a, angular_dims)) / scale for a in corrected_actions]
+        steps = np.concatenate(step_arrays)
         speeds = np.concatenate([_speed(a, scale, ds.fps) for a in actions])
         p75 = float(np.nanpercentile(speeds, 75)) if np.isfinite(speeds).any() else 0.0
         # a dim with scale already NaN'd out above (constant dataset-wide) makes its whole
@@ -314,6 +323,13 @@ class DatasetContext:
             step_p99[w] = p99
             step_p99[a] = p99
         half_quaternion_groups = [(w, a, hscale) for w, a, hscale, _p99 in half_quaternion_stats]
+        start_transient_dims = _dataset_wide_start_transient_dims(
+            step_arrays,
+            step_p99,
+            cfg.spike_factor,
+            cfg.start_transient_window_frames,
+            cfg.start_transient_min_frac,
+        )
         idle_speed = cfg.idle_fraction_of_p75 * p75
         stale_fracs = [
             float(_stale_mask(e.action, e.state, scale, idle_speed, ds.fps).mean())
@@ -334,6 +350,7 @@ class DatasetContext:
             rotation_vector_groups=rotation_vector_groups,
             quaternion_groups=quaternion_groups,
             half_quaternion_groups=half_quaternion_groups,
+            start_transient_dims=start_transient_dims,
             stale_state_baseline=stale_state_baseline,
             sync_corr_baseline=sync_corr_baseline,
             **video_ctx,
@@ -1109,6 +1126,66 @@ def _bridge_sustained_motion_gaps(big: np.ndarray, step: np.ndarray, max_gap: in
     return out
 
 
+def _dataset_wide_start_transient_dims(
+    step_arrays: list[np.ndarray],
+    step_p99: np.ndarray,
+    spike_factor: float,
+    window: int,
+    min_frac: float,
+) -> np.ndarray:
+    """Action dims with a "big" step (exceeding ``spike_factor * step_p99``) somewhere in
+    the first ``window`` frames -- the one span every episode can be compared at regardless
+    of its own length -- in at least ``min_frac`` of the dataset's episodes.
+
+    Found on real Hub datasets (``lerobot/aloha_sim_insertion_scripted``,
+    ``lerobot/aloha_sim_transfer_cube_scripted``): 15/15 episodes of each carried an
+    identical "1 abrupt action jump(s)" smoothness flag, always at step-index 0-2 of the
+    episode, on the bimanual arms' shoulder and wrist joints -- confirmed directly that the
+    flagged steps are nearly byte-identical across every episode (e.g. ``left_shoulder``'s
+    first three steps: -0.362, -0.481/-0.482, -0.272..-0.275 on all 15), though not every
+    dim's own big step lands at exactly the same step-index: the shoulder moves first
+    (step-index 0), the wrist follows one frame later (step-index 1), as one continuous
+    multi-joint settling motion. This is a scripted policy resetting to the exact same
+    fixed pose before every recording and then snapping to the task's actual start pose in
+    the first couple of frames -- a property of the *scripted controller*, not of any
+    individual demo, since it recurs on the same dims with nearly the same magnitude on
+    literally every episode. The matching "_human" (teleoperated) release of the same two
+    tasks has no such pattern and scores cleanly, confirming this is specific to a
+    scripted/replayed episode's deterministic reset, not an inherent property of the task.
+
+    Requiring (nearly) every episode to show it, rather than excluding the dim outright
+    like the gripper/noise-dominated-dim exclusions do, means a real teleop dataset where a
+    recording genuinely starts mid-motion on just a handful of episodes is still flagged on
+    those episodes -- only a dataset-wide, start-of-episode repeat is treated as a
+    controller artifact. Skipped below 5 qualifying episodes, the same floor used by the
+    other dataset-wide baselines (``stale_state_baseline``, ``sync_corr_baseline``).
+    """
+    out = np.zeros(step_p99.shape, dtype=bool)
+    qualifying = [s for s in step_arrays if len(s) > 0]
+    if len(qualifying) < 5:
+        return out
+    limit = spike_factor * step_p99
+    counts = np.zeros(step_p99.shape)
+    for s in qualifying:
+        w = min(window, len(s))
+        counts += (np.abs(s[:w]) > limit).any(axis=0)
+    frac = counts / len(qualifying)
+    return np.isfinite(step_p99) & (frac >= min_frac)
+
+
+def _suppress_start_transient(
+    big: np.ndarray, start_transient_dims: np.ndarray, window: int
+) -> None:
+    """Clear every big-step flag in the first ``window`` frames of the episode for a dim
+    identified as a dataset-wide scripted-reset transient (see
+    ``_dataset_wide_start_transient_dims``). A later jump on the same dim, once the episode
+    has settled into its own task, is unaffected. Mutates ``big`` in place.
+    """
+    w = min(window, len(big))
+    for d in np.flatnonzero(start_transient_dims):
+        big[:w, d] = False
+
+
 def _speed(action: np.ndarray, scale: np.ndarray, fps: float) -> np.ndarray:
     """RMS speed across (scaled) action dims, one value per transition.
 
@@ -1481,6 +1558,8 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
         _suppress_rotation_vector_flips(
             ep.action, big, ctx.rotation_vector_groups, cfg.rotvec_pi_tol, cfg.rotvec_cancel_frac
         )
+    if ctx.start_transient_dims is not None and ctx.start_transient_dims.any():
+        _suppress_start_transient(big, ctx.start_transient_dims, cfg.start_transient_window_frames)
     any_big = big.any(axis=1)
     # a glitch is a large step immediately reversed by a large step on the same dim. This
     # must run on the *un-bridged* big frames: bridging below fills in frames whose own
