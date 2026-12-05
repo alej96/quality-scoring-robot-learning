@@ -761,13 +761,41 @@ def _wrap_pi(x: np.ndarray) -> np.ndarray:
 
 
 _AXIS_SUFFIX = re.compile(r"^(.+)_([a-zA-Z])_rad$")
+_RPY_SUFFIX = re.compile(r"^(.+)[._](roll|pitch|yaw)$", re.IGNORECASE)
+_RPY_TO_AXIS = {"roll": "x", "pitch": "y", "yaw": "z"}
+
+
+def _axis_suffix(name: str) -> tuple[str, str] | None:
+    """Return ``(group prefix, axis letter in 'x'/'y'/'z')`` for a dim name ending in either
+    the ``<prefix>_x_rad`` convention or a roll/pitch/yaw convention (``<prefix>.roll``,
+    ``<prefix>_yaw``, ...), or ``None`` if it matches neither.
+
+    Found on a real Hub dataset beyond the existing validation set
+    (``unitreerobotics/G1_WBT_Inspire_Plastic_Box_Parts``, a Unitree G1 humanoid): its
+    ``right_ee_pose_gripper_torso.roll``/``.pitch``/``.yaw`` (a Cartesian end-effector pose)
+    carries the exact same gimbal-lock artifact ``_angular_pair_axes`` already fixes for the
+    ``_x_rad``/``_z_rad`` naming convention, just spelled out as words instead of axis
+    letters -- confirmed directly: at every flagged frame, ``pitch`` sits near its own
+    +-pi/2 singularity (e.g. -1.44, -1.21, -1.35 rad) and ``roll``/``yaw`` individually swing
+    by 0.3-0.7 rad while their ``roll + yaw`` (or ``roll - yaw``, sign-convention dependent)
+    combination moves by under 0.1 rad -- the same "x/z swap for a y/pitch singularity" shape,
+    under "roll"/"pitch"/"yaw" instead of "x"/"y"/"z".
+    """
+    m = _AXIS_SUFFIX.match(name)
+    if m:
+        return m.group(1), m.group(2).lower()
+    m = _RPY_SUFFIX.match(name)
+    if m:
+        return m.group(1), _RPY_TO_AXIS[m.group(2).lower()]
+    return None
 
 
 def _angular_pair_axes(
     action_names: list[str] | None, angular_dims: np.ndarray | None
 ) -> list[tuple[int, int]]:
     """Pairs of wrapped-angle dims that are the x/z axes of the same Euler-angle rotation
-    triple (same feature-name prefix, e.g. ``eef_rot_euler_x_rad``/``eef_rot_euler_z_rad``).
+    triple (same feature-name prefix, e.g. ``eef_rot_euler_x_rad``/``eef_rot_euler_z_rad``,
+    or ``ee_pose.roll``/``ee_pose.yaw``).
 
     Found on a real dataset (``RoboCOIN/Agilex_Cobot_Magic_place_towel_flat``): when the
     middle (``_y_rad``, pitch) axis nears its own +-pi/2 gimbal-lock singularity, a tiny real
@@ -776,16 +804,17 @@ def _angular_pair_axes(
     like an abrupt jump. The exact combination that stays (near) constant through this --
     ``x - z`` or ``x + z``, depending on sign convention -- is checked directly in
     ``check_smoothness`` rather than relying on locating the pitch axis itself, so this needs
-    no assumption about which Euler convention or axis order produced the data.
+    no assumption about which Euler convention or axis order produced the data. See
+    ``_axis_suffix`` for the roll/pitch/yaw naming convention this also covers.
     """
     if action_names is None or angular_dims is None:
         return []
     groups: dict[str, dict[str, int]] = {}
     for i in np.nonzero(angular_dims)[0]:
         name = action_names[i] if i < len(action_names) else None
-        m = _AXIS_SUFFIX.match(name) if name else None
+        m = _axis_suffix(name) if name else None
         if m:
-            groups.setdefault(m.group(1), {})[m.group(2).lower()] = int(i)
+            groups.setdefault(m[0], {})[m[1]] = int(i)
     return [(g["x"], g["z"]) for g in groups.values() if "x" in g and "z" in g]
 
 
