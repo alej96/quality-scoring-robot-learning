@@ -8,6 +8,7 @@ from demoqc.checks import (
     Config,
     DatasetContext,
     _angular_action_dims,
+    _angular_pair_axes,
     _half_quaternion_action_groups,
     _quaternion_action_groups,
     evaluate,
@@ -261,6 +262,80 @@ def test_smoothness_ignores_gimbal_lock_pair_cancellation():
     # episode of two real datasets (RoboCOIN/Agilex_Cobot_Magic_heat_burger and
     # _place_towel_flat).
     results = {r.episode_index: r for r in evaluate(_gimbal_lock_dataset())}
+
+    gimbal_result = results[7]
+    assert gimbal_result.metrics["spikes"] == 0
+    assert gimbal_result.metrics["jumps"] == 0
+    assert not [f for f in gimbal_result.flags if f.check == "smoothness"], gimbal_result.flags
+
+    # the fix must not blind the check to a real jump on just one of the paired dims
+    jump_result = results[8]
+    assert jump_result.metrics["jumps"] > 0
+    assert "smoothness" in _checks(jump_result)
+
+
+def test_angular_pair_axes_matches_roll_pitch_yaw_naming():
+    # _AXIS_SUFFIX's "_x_rad"/"_z_rad" convention never matches a dotted roll/pitch/yaw
+    # name, so a group named this way (the real dataset's own convention, see
+    # _gimbal_lock_rpy_dataset below) must still pair up via the roll/pitch/yaw mapping.
+    names = ["ee_pose.roll", "ee_pose.pitch", "ee_pose.yaw", "unrelated_yaw_only"]
+    angular_dims = np.array([True, True, True, True])
+    pairs = _angular_pair_axes(names, angular_dims)
+    assert pairs == [(0, 2)]
+
+
+def _gimbal_lock_rpy_dataset() -> Dataset:
+    """Same shape as ``_gimbal_lock_dataset``, but named with the roll/pitch/yaw convention
+    (``ee_pose.roll``/``ee_pose.yaw``) a real dataset beyond the existing validation set
+    (``unitreerobotics/G1_WBT_Inspire_Plastic_Box_Parts``) actually uses, instead of
+    ``_x_rad``/``_z_rad``.
+    """
+    n = 90  # 3s at FPS
+    t = np.arange(n)
+    names = ["ee_pose.roll", "ee_pose.yaw", "joint"]
+
+    def episode(idx: int, roll: np.ndarray, yaw: np.ndarray) -> Episode:
+        joint = 5.0 * np.sin(2 * np.pi * t / n) + 0.01 * idx
+        action = np.stack([roll, yaw, joint], axis=1)
+        return Episode(
+            index=idx, timestamps=t / FPS, frame_index=t, action=action, state=action.copy()
+        )
+
+    def wrap(angle_step: float, phase: float) -> np.ndarray:
+        return np.mod(angle_step * t + phase + np.pi, 2 * np.pi) - np.pi
+
+    clean = [episode(i, wrap(0.02, 0.1 * i), wrap(0.017, -0.1 * i)) for i in range(6)]
+    wrap_provider = episode(6, wrap(0.15, 0.0), wrap(0.13, 1.0))
+
+    gimbal_roll = np.full(n, 0.3)
+    gimbal_yaw = np.full(n, -0.2)
+    gimbal_roll[45:] += 1.2  # pitch near its own +-pi/2 singularity: roll and yaw each swing
+    gimbal_yaw[45:] += 1.2  # by the same amount, but roll - yaw barely moves -- no real motion
+    gimbal_ep = episode(7, gimbal_roll, gimbal_yaw)
+
+    jump_roll = np.full(n, 0.3)
+    jump_yaw = np.full(n, -0.2)
+    jump_roll[45:] += 1.2  # only one axis jumps: a real, unrelated defect
+    jump_ep = episode(8, jump_roll, jump_yaw)
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, wrap_provider, gimbal_ep, jump_ep],
+        action_names=names,
+    )
+
+
+def test_smoothness_ignores_gimbal_lock_pair_cancellation_with_roll_pitch_yaw_names():
+    # Found on a real Hub dataset beyond the existing validation set
+    # (unitreerobotics/G1_WBT_Inspire_Plastic_Box_Parts, a Unitree G1 humanoid): its
+    # right_ee_pose_gripper_torso.roll/.pitch/.yaw carries the exact gimbal-lock artifact
+    # _angular_pair_axes already fixed for the "_x_rad"/"_z_rad" naming convention, just
+    # under "roll"/"pitch"/"yaw" instead -- never matched by the old regex, so the
+    # suppression never ran on these dims at all.
+    results = {r.episode_index: r for r in evaluate(_gimbal_lock_rpy_dataset())}
 
     gimbal_result = results[7]
     assert gimbal_result.metrics["spikes"] == 0
