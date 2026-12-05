@@ -1817,6 +1817,79 @@ Work top-down through **Next up**. Each item should ship in one focused session
       fallback path is unchanged and this is a no-op whenever a dataset has no actuator
       dim alongside a trigger/squeeze one. Also ran `pytest -m network`: all network tests
       pass.
+- [x] **Fix `check_smoothness` flagging a Cartesian end-effector pose's gimbal-lock swing as
+      an abrupt action jump under the "roll"/"pitch"/"yaw" naming convention.** Found while
+      hunting for real-dataset bugs beyond the existing validation set (no unchecked item
+      remained under "Next up"): running `demoqc score` against several newly-listed Hub
+      datasets (`list_datasets(filter="LeRobot", sort="downloads")`, then `demoqc score
+      --max-episodes 20`), two Unitree G1 humanoid "whole-body tracking" datasets --
+      `unitreerobotics/G1_WBT_Inspire_Plastic_Box_Parts` (17/20 episodes, mean 88.7) and
+      `unitreerobotics/G1_WBT_Brainco_Laundry_Basket_Washer` (17/20 episodes, mean 89.3) --
+      carried a `smoothness` "abrupt action jump(s)" flag dominated by one dim group each:
+      `right_ee_pose_gripper_torso.yaw`/`.roll` and `right_ee_pose_gripper_base.yaw`/`.roll`
+      (a Cartesian end-effector pose relative to the torso/base, logged alongside the same
+      motion's joint-space `right_arm.*` dims). Per-frame inspection of the flagged frames
+      found the already-fixed `_angular_pair_axes` gimbal-lock pattern exactly (2026-11-11,
+      found on `RoboCOIN/Agilex_Cobot_Magic_place_towel_flat`): at every flagged frame,
+      `.pitch` sits near its own +-pi/2 singularity (e.g. -1.44, -1.21, -1.35 rad) while
+      `.roll` and `.yaw` individually swing by 0.3-0.7 rad in one frame, yet `roll + yaw` (or
+      `roll - yaw`, sign-convention dependent) moves by under 0.1 rad -- confirmed directly on
+      every flagged frame of both datasets -- i.e. the real orientation barely changed. Root
+      cause: `_angular_pair_axes` only matches the `<prefix>_x_rad`/`<prefix>_z_rad` naming
+      convention (`_AXIS_SUFFIX = re.compile(r"^(.+)_([a-zA-Z])_rad$")`), so a dim named with
+      the equally common aerospace/robotics "roll"/"pitch"/"yaw" words instead of bare axis
+      letters never matched at all, and the gimbal-lock suppression that already exists for
+      this exact artifact never ran on these dims. Fixed by adding `checks._axis_suffix`, a
+      small wrapper tried by `_angular_pair_axes` that falls back to a new
+      `_RPY_SUFFIX = re.compile(r"^(.+)[._](roll|pitch|yaw)$", re.IGNORECASE)` (mapping
+      roll/pitch/yaw to x/y/z, the standard convention, confirmed correct by the data: it's
+      `.pitch`, the "y" axis, that sits near the singularity in both real datasets) whenever
+      the `_rad`-suffixed convention doesn't match; `_rotation_vector_groups` is intentionally
+      left on the narrower `_AXIS_SUFFIX`-only match, since a dataset naming a literal
+      axis-angle rotation vector "roll"/"pitch"/"yaw" (words that specifically imply
+      independent Euler angles) would be a real naming contradiction, not a convention this
+      fix should extend to. New `tests/test_checks.py::test_angular_pair_axes_matches_roll_pitch_yaw_naming`
+      (a direct `_angular_pair_axes` assertion) and
+      `test_smoothness_ignores_gimbal_lock_pair_cancellation_with_roll_pitch_yaw_names` (the
+      full false-positive reproduction, mirroring the existing `_gimbal_lock_dataset` fixture
+      with `.roll`/`.yaw` dotted names instead of `_x_rad`/`_z_rad`) both fail without this
+      change (confirmed via `git stash` on just `src/demoqc/checks.py` -- the direct test gets
+      `[]` instead of `[(0, 2)]`, and the full reproduction asserts `1 == 0` on `jumps`,
+      reproducing the real datasets' false positive exactly). Validated on the real datasets:
+      `demoqc score unitreerobotics/G1_WBT_Inspire_Plastic_Box_Parts --max-episodes 20` went
+      from mean 88.7 (`smoothness` x17) to mean 89.7 (`smoothness` x16); `demoqc score
+      unitreerobotics/G1_WBT_Brainco_Laundry_Basket_Washer --max-episodes 20` went from mean
+      89.3 (`smoothness` x17, `idle` x2) to mean 91.8 (`smoothness` x15, `idle` x2) -- a third
+      real dataset found in the same scan, `unitreerobotics/G1_WBT_Brainco_Collect_Plates_Into_Dishwasher`,
+      and a fourth, `unitreerobotics/G1_Dex1_Fasten_The_Belt_To_The_Pants` (flagged on
+      genuinely different dims -- duplicated `lower_body.*`/`left_leg.*`/`right_leg.*` leg
+      joints, not a pose dim -- tracked as a follow-up below, not touched by this fix),
+      reproduced byte-identical mean scores and flag counts before/after (96.3/`smoothness`
+      x11 and 85.5/`smoothness` x19), confirming this only removes the one artifact it
+      targets. Re-ran the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) plus every dataset from the original
+      gimbal-lock, rotation-vector and quaternion-sign-flip fixes
+      (`RoboCOIN/Agilex_Cobot_Magic_place_towel_flat`, `_heat_burger`,
+      `RoboCOIN/AI2_Alphabot_2_sort_garbage_bag_and_box`,
+      `RoboCOIN/Galbot_G1_load_floor_trash_3`, `adityx23/icl-dataset`) and got byte-identical
+      mean scores and flag counts to every prior Log entry on all ten (97.1 / 92.9 / 92.2 /
+      99.2 / 95.2 / 93.6 / 94.1 / 98.8 / 93.8 / 97.8), confirming this is a no-op whenever a
+      dataset has no roll/pitch/yaw-named dim pair to begin with. Also ran `pytest -m
+      network`: all network tests pass.
+      Follow-up: `unitreerobotics/G1_Dex1_Fasten_The_Belt_To_The_Pants` (85.5, `smoothness`
+      x19/20 episodes) and several other Unitree G1 "whole-body tracking"/"Dex1" datasets
+      scanned in the same session (`G1_Dex1_Hang_To_Dry_Socks`, `G1_Dex1_Wipe_Table`,
+      `G1_WBT_Brainco_Collect_Plates_Into_Dishwasher`) still carry real-looking `smoothness`
+      jumps on their `lower_body.*`/`left_leg.*`/`right_leg.*` (hip/knee/ankle) joints --
+      confirmed the dataset logs the *same* leg-joint values twice under two different
+      feature-group prefixes (`lower_body.left_hip_yaw` and `left_leg.hip_yaw` are
+      byte-identical throughout), but the jump counts and locations vary episode-to-episode
+      (3-12 per episode, no consistent dataset-wide pattern the way every previously-fixed
+      artifact showed), consistent with genuine balance-controller jerkiness on this
+      humanoid's legs rather than a representation artifact -- needs more real-dataset
+      evidence (or a teleop-domain explanation for why a stationary bimanual task's legs
+      move abruptly at all) before treating it as a tool bug.
 
 ## Needs the owner
 
@@ -2769,3 +2842,10 @@ Work top-down through **Next up**. Each item should ship in one focused session
   fix, unreachable by any name-based gripper exclusion since this dataset has no per-dim
   feature names at all): mean 95.0, `smoothness` x46 -> 99.7, 0 `smoothness` flags. See the
   "Next up" entry for the full root cause and validation details.
+- 2026-12-05: Fixed `check_smoothness` flagging a Cartesian end-effector pose's gimbal-lock
+  swing as an abrupt action jump when the pose is named with the "roll"/"pitch"/"yaw"
+  convention instead of `_x_rad`/`_z_rad` -- found on
+  `unitreerobotics/G1_WBT_Inspire_Plastic_Box_Parts` (mean 88.7, `smoothness` x17 -> mean
+  89.7, `smoothness` x16) and `unitreerobotics/G1_WBT_Brainco_Laundry_Basket_Washer` (mean
+  89.3, `smoothness` x17 -> mean 91.8, `smoothness` x15). See the "Next up" entry for the
+  full root cause and validation details.
