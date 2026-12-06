@@ -1890,6 +1890,58 @@ Work top-down through **Next up**. Each item should ship in one focused session
       humanoid's legs rather than a representation artifact -- needs more real-dataset
       evidence (or a teleop-domain explanation for why a stationary bimanual task's legs
       move abruptly at all) before treating it as a tool bug.
+- [x] **Fix `demoqc score`/`dedupe` silently misattributing frames (and losing whole
+      episodes outright under `--max-episodes`/`--episodes`) when a v2.x dataset's
+      per-episode file has an `episode_index` column that disagrees with its own
+      filename.** Found by scanning real Hub datasets beyond the existing validation set
+      (`list_datasets(filter="LeRobot", sort="downloads")`, then `demoqc score
+      --max-episodes 20` on each): `jchandru08/so100_press_red_button` (a real SO-100
+      community dataset, 29 episodes) carried 3 `metadata` ERROR flags ("metadata says N
+      frames, data has M") on 3 of the 20 requested episodes, and loaded only 18 of the 20
+      requested episodes outright -- 2 vanished with no error at all. Root cause: this
+      dataset's recording tool had deleted some bad takes partway through recording and
+      renumbered the remaining per-episode files and `meta/episodes.jsonl` entries
+      contiguously (files/metadata both run 0..28), but never rewrote the stale,
+      pre-deletion `episode_index` values baked into each file's own rows (confirmed
+      directly: `episode_000014.parquet`'s own `episode_index` column reads `16` in every
+      row, `episode_000015.parquet` reads `17`, and so on with a growing +2/+3 offset
+      further into the file). `_read_frames` grouped frames by that stale column instead of
+      the filename -- the whole point of being "format-agnostic across v2.x/v3.0 layouts"
+      per this file's own docstring -- so file 14's frames landed in the group for episode
+      16 (clobbering episode 16's own, correct frames with the wrong ones and leaving
+      episode 14 with none), while `_resolve_episodes`' `want`-filtering silently dropped
+      any file whose internal value fell outside the requested range, explaining the 2
+      missing episodes under `--max-episodes 20` (their real position was inside the
+      window, but their stale internal value wasn't). Fixed by having `_read_frames` treat
+      the filename as authoritative for a v2.x file: when `episode_{idx:06d}.parquet`'s own
+      `episode_index` column doesn't match `idx`, every row's value is overwritten to `idx`
+      before concatenation -- the same assumption `_needed_data_filenames` already makes
+      for narrowing (it builds candidate filenames directly from the *requested* indices,
+      never consulting the files' own content), and the same thing `meta/episodes.jsonl`,
+      episode-stats and video paths are all keyed on. `Dataset.warnings` gains an entry
+      naming the corrected files when this fires, so a dataset with this defect isn't
+      silently "fixed" with no explanation. New
+      `tests/test_dataset.py::test_stale_v2x_episode_index_uses_the_filename_instead` (a new
+      `stale_v2x_episode_index` dict param on `tests/conftest.py`'s `write_dataset`/
+      `make_dataset` writes two of five v2.x episode files with a different internal
+      `episode_index` than their filename, reproducing the real dataset's exact shape) 
+      asserts all 5 episodes load with the right index and length and the warning names the
+      corrected files; fails without this change (confirmed via `git stash` on just
+      `src/demoqc/dataset.py` -- asserts `[0, 1, 2, 3, 4]` and gets `[0, 1, 2, 7, 8]`,
+      reproducing the real dataset's episode-loss exactly). Validated on the real dataset:
+      `demoqc score jchandru08/so100_press_red_button --max-episodes 20` went from mean
+      score computed over only 18/20 episodes with 3 `metadata` ERROR flags (effectively
+      53.3 once the 2 silently-dropped episodes are counted as failures) to mean 99.4 over
+      the correct 20/20 episodes, 0 `metadata` flags, plus a `demoqc: warning: 6 data
+      file(s) had an episode_index column that disagreed with their own filename...`
+      message naming exactly the affected files; the full, uncapped 29-episode load also
+      now returns all 29 episodes with every `meta_length == length`. Re-ran the full
+      existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got byte-identical mean scores and
+      flag counts to the most recent prior Log entries on all five (97.0 / 94.6 / 89.3 /
+      99.9 / 95.3), confirming this is a no-op whenever a v2.x dataset's files already agree
+      with their own filenames. Also ran `pytest -m network`: all network tests pass.
 
 ## Needs the owner
 
@@ -2849,3 +2901,10 @@ Work top-down through **Next up**. Each item should ship in one focused session
   89.7, `smoothness` x16) and `unitreerobotics/G1_WBT_Brainco_Laundry_Basket_Washer` (mean
   89.3, `smoothness` x17 -> mean 91.8, `smoothness` x15). See the "Next up" entry for the
   full root cause and validation details.
+- 2026-12-06: Fixed `demoqc score`/`dedupe` misattributing frames between episodes (and
+  silently losing whole episodes under `--max-episodes`/`--episodes`) when a v2.x dataset's
+  per-episode parquet file has an `episode_index` column that disagrees with its own
+  filename -- found on `jchandru08/so100_press_red_button` (mean score computed over only
+  18/20 requested episodes with 3 bogus `metadata` errors -> mean 99.4 over the correct
+  20/20 episodes, 0 `metadata` flags). See the "Next up" entry for the full root cause and
+  validation details.
