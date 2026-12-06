@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -252,7 +253,7 @@ def load_dataset(
                 structured_subkeys[col] = subkeys
     extra_columns = [k for subkeys in structured_subkeys.values() for k in subkeys]
 
-    frames = _read_frames(path, want, info, extra_columns)
+    frames, stale_episode_index_files = _read_frames(path, want, info, extra_columns)
     tasks = _read_tasks(path)
 
     for col, subkeys in list(structured_subkeys.items()):
@@ -271,6 +272,13 @@ def load_dataset(
             del structured_subkeys[col]
 
     warnings: list[str] = []
+    if stale_episode_index_files:
+        warnings.append(
+            f"{len(stale_episode_index_files)} data file(s) had an episode_index column "
+            f"that disagreed with their own filename (likely stale metadata left behind by "
+            f"a deleted/renumbered episode); the filename was used instead: "
+            f"{stale_episode_index_files}"
+        )
     if duplicate_episodes:
         # The dataset's own metadata assigns this episode_index to more than one recording
         # (e.g. two upload/recording sessions that each started numbering from where an
@@ -462,9 +470,12 @@ def _download(
     return Path(local)
 
 
+_V2X_EPISODE_FILENAME = re.compile(r"episode_(\d+)\.parquet$")
+
+
 def _read_frames(
     root: Path, want: frozenset[int] | None, info: dict, extra_columns: list[str] = ()
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, list[int]]:
     files = sorted((root / "data").rglob("*.parquet"))
     if not files:
         raise FileNotFoundError(f"no parquet files under {root / 'data'}")
@@ -474,11 +485,40 @@ def _read_frames(
             narrowed = [f for f in files if f.name in names]
             if narrowed:
                 files = narrowed
+    is_v2x = not str(info.get("codebase_version", "")).startswith("v3")
     wanted_columns = _FRAME_COLUMNS + ["task_index"] + list(extra_columns)
     tables = []
+    stale_episode_index_files: list[int] = []
     for f in files:
         names = set(pq.read_schema(f).names)
-        tables.append(pq.read_table(f, columns=[c for c in wanted_columns if c in names]))
+        table = pq.read_table(f, columns=[c for c in wanted_columns if c in names])
+        # v2.x is one episode per file, named by that episode's index (the ``data_path``
+        # template in meta/info.json embeds it directly, and meta/episodes.jsonl's own
+        # ``episode_index`` already assumes the filename is authoritative -- see
+        # ``_needed_data_filenames`` below). A real dataset can still disagree: e.g. a
+        # recording tool that deletes a bad take and renumbers the remaining files/
+        # episodes.jsonl entries contiguously, but never rewrites the stale, pre-deletion
+        # ``episode_index`` values baked into each file's own rows. Grouping by that stale
+        # column instead of the (correct) filename then merges/misattributes whole files'
+        # worth of frames under the wrong episode -- confirmed on a real Hub dataset
+        # (jchandru08/so100_press_red_button): several files' internal episode_index was
+        # offset from their filename by 2-3, so frames from file 14 (named episode_000014,
+        # but internally tagged episode_index=16) landed in the group for episode 16 while
+        # the frames rightfully at position 14/15 vanished from ``want`` filtering and the
+        # "no such episode" count was silently off. Filename wins: it's what every other
+        # piece of metadata (episodes.jsonl, episode-stats, video paths) is keyed on.
+        if is_v2x and "episode_index" in table.schema.names:
+            m = _V2X_EPISODE_FILENAME.search(f.name)
+            if m:
+                file_episode_index = int(m.group(1))
+                col = table.column("episode_index")
+                if col.to_pylist() != [file_episode_index] * table.num_rows:
+                    stale_episode_index_files.append(file_episode_index)
+                    fixed = pa.array([file_episode_index] * table.num_rows, type=col.type)
+                    table = table.set_column(
+                        table.schema.get_field_index("episode_index"), "episode_index", fixed
+                    )
+        tables.append(table)
     # "permissive" (not "default") is required here: some real datasets' per-episode/file
     # parquet files disagree on the dtype of the same column (e.g. float32 vs float64 for
     # `action`), and "default" raises instead of unifying to the common wider type.
@@ -489,7 +529,7 @@ def _read_frames(
             raise ValueError(f"dataset frames are missing the '{required}' column")
     if want is not None:
         df = df[df["episode_index"].isin(want)]
-    return df
+    return df, sorted(stale_episode_index_files)
 
 
 def _stack(group: pd.DataFrame, column: str) -> np.ndarray | None:
