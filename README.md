@@ -142,6 +142,24 @@ or guessing, and prints a warning naming the affected indices so the rest of the
 still scores cleanly. Explicitly requesting one of those indices via `--episodes` raises a
 clear error instead of the generic "not in the dataset" one.
 
+## A v2.x episode file whose `episode_index` disagrees with its own filename
+
+LeRobot v2.x stores one episode per parquet file, named `episode_<index>.parquet` directly
+from that episode's index -- `meta/episodes.jsonl` and every other piece of metadata
+(episode stats, video paths) are keyed on that same, filename-derived numbering. A real
+dataset's recording tool can delete a bad take and renumber the remaining files and
+`episodes.jsonl` entries contiguously afterwards, without rewriting the stale,
+pre-deletion `episode_index` values baked into each file's own rows -- so a file named
+`episode_000014.parquet` can carry `episode_index=16` in every one of its rows. Grouping
+frames by that stale column instead of the filename silently misattributes whole files'
+worth of frames to the wrong episode: some episodes vanish from the loaded set entirely
+(none of their real frames match any requested index) while others gain another file's
+frames, producing bogus `metadata` flags ("metadata says N frames, data has M") and losing
+episodes outright under `--episodes`/`--max-episodes`. `demoqc` treats the filename as
+authoritative for a v2.x data file -- the same assumption every other part of the dataset's
+own metadata already makes -- and prints a warning naming the affected files instead of
+scoring a dataset with misattributed frames.
+
 ## Datasets with a structured `action`/`observation.state` feature
 
 Some real datasets (e.g. a car-driving dataset with a mixed continuous/discrete action
