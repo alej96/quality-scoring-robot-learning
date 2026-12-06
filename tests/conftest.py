@@ -144,6 +144,7 @@ def write_dataset(
     structured_action_state: bool = False,
     mixed_dtype_files: bool = False,
     second_camera: bool = False,
+    stale_v2x_episode_index: dict[int, int] | None = None,
 ) -> Path:
     """``data_files`` > 1 spreads the episodes over that many v3.0 data files.
 
@@ -172,7 +173,12 @@ def write_dataset(
     dtype of the same column across the dataset. ``second_camera`` adds a second camera
     (``observation.images.wrist``, controlled per-episode by ``EpisodeSpec.camera2_dead``)
     alongside the usual ``observation.images.top``, so a test can make one camera
-    dataset-wide dead while the other stays healthy.
+    dataset-wide dead while the other stays healthy. ``stale_v2x_episode_index`` (v2.x only)
+    maps an episode's file-position index to a different value to write into that file's own
+    ``episode_index`` column, matching a real dataset
+    (``jchandru08/so100_press_red_button``) whose recording tool deleted some bad takes and
+    renumbered the remaining files/``episodes.jsonl`` entries contiguously, without rewriting
+    the stale, pre-deletion ``episode_index`` values baked into each file's own rows.
     """
     (root / "meta").mkdir(parents=True)
     (root / "data" / "chunk-000").mkdir(parents=True)
@@ -188,10 +194,11 @@ def write_dataset(
             extra = np.full((len(action), 1), 1.0) + rng.normal(0, 1e-4, (len(action), 1))
             action = np.hstack([action, extra])
         n = len(ts)
+        file_episode_index = stale_v2x_episode_index.get(ep, ep) if stale_v2x_episode_index else ep
         frame_cols = {
             "timestamp": ts.astype(np.float32),
             "frame_index": np.arange(n),
-            "episode_index": ep,
+            "episode_index": file_episode_index,
             "index": np.arange(index, index + n),
             "task_index": 0,
         }
@@ -406,6 +413,7 @@ def make_dataset(tmp_path):
         structured_action_state: bool = False,
         mixed_dtype_files: bool = False,
         second_camera: bool = False,
+        stale_v2x_episode_index: dict[int, int] | None = None,
     ) -> Path:
         return write_dataset(
             tmp_path / f"ds-{version}",
@@ -420,6 +428,7 @@ def make_dataset(tmp_path):
             structured_action_state,
             mixed_dtype_files,
             second_camera,
+            stale_v2x_episode_index,
         )
 
     return _make

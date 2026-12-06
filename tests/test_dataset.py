@@ -56,6 +56,33 @@ def test_wrapped_feature_names_are_flattened(make_dataset):
     assert ds.state_names == FEATURE_NAMES
 
 
+def test_stale_v2x_episode_index_uses_the_filename_instead(make_dataset):
+    # Found scoring a real Hub dataset (jchandru08/so100_press_red_button): its recording
+    # tool deleted some bad takes and renumbered the remaining per-episode files and
+    # meta/episodes.jsonl entries contiguously (0..28), but never rewrote the stale,
+    # pre-deletion episode_index values baked into each file's own rows -- so file
+    # "episode_000014.parquet" (meta/episodes.jsonl says episode_index=14, length=594)
+    # actually carried episode_index=16 in every one of its rows. Grouping by that stale
+    # column instead of the filename merged/misattributed whole files' worth of frames
+    # under the wrong episode: some episodes vanished (none of their real frames matched
+    # any requested index) while others silently gained another file's frames, producing
+    # bogus "metadata says N frames, data has M" errors and losing episodes outright when
+    # narrowed with --max-episodes. Every one of the 5 episodes must load intact, keyed by
+    # its filename position, with its own real length and no cross-episode contamination.
+    specs = clean_specs(5)
+    ds = load_dataset(make_dataset(specs, "v2.1", stale_v2x_episode_index={3: 7, 4: 8}))
+
+    assert [e.index for e in ds.episodes] == [0, 1, 2, 3, 4]
+    for ep, spec in zip(ds.episodes, specs, strict=True):
+        assert ep.length == int(spec.seconds * FPS)
+        assert ep.meta_length == ep.length
+    assert ds.warnings == [
+        "2 data file(s) had an episode_index column that disagreed with their own "
+        "filename (likely stale metadata left behind by a deleted/renumbered episode); "
+        "the filename was used instead: [3, 4]"
+    ]
+
+
 def test_loads_dataset_with_mixed_dtype_across_data_files(make_dataset):
     # Found scoring a real Hub dataset (RoboCOIN/Agilex_Cobot_Magic_place_towel_flat):
     # scoring the whole dataset crashed with pyarrow.lib.ArrowTypeError ("Unable to merge:
