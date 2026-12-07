@@ -56,6 +56,11 @@ class Config:
     min_ldlj_diff: float = 1.0  # jerkier-than-peers also needs an LDLJ gap from the median
     # of at least this many nats (~2.7x the underlying jerk integral) -- guards against a
     # z-score inflated by a tiny MAD when most episodes share a near-identical motion
+    min_ldlj_peers: int = 10  # jerkier-than-peers needs at least this many episodes with a
+    # valid LDLJ, not just 5 -- with only 5-6 peers the median/MAD can still be a near-exact
+    # fit to everything but the one outlier, so a value that's actually common once more
+    # episodes are loaded (e.g. via --max-episodes) gets an extreme, sample-size-dependent
+    # z-score instead of a stable one; see check_relative
     sync_max_lag_s: float = 0.5  # search window for action/state cross-correlation
     sync_min_peak_corr: float = 0.4  # below this, the lag estimate is unreliable
     sync_corr_min_drop: float = 0.25  # once a dataset has a reliable baseline peak correlation
@@ -1934,7 +1939,7 @@ def check_relative(
 
     ldlj = np.array([r.metrics.get("ldlj", np.nan) for r in results])
     valid = ldlj[np.isfinite(ldlj)]
-    if len(valid) >= 5:
+    if len(valid) >= cfg.min_ldlj_peers:
         # LDLJ is a log, so a fixed gap in nats is a fixed *relative* change in the
         # underlying (always-positive) dimensionless jerk integral, regardless of this
         # dataset's own absolute LDLJ range -- unlike the length check above, there's no
@@ -1950,6 +1955,19 @@ def check_relative(
         # jerkier-than-peers episodes already in the validated benchmark set (e.g.
         # shylee/so100_cube, jccj/so100_block_in_cup) all have gaps of 1.4+ nats, well
         # clear of this floor.
+        #
+        # The ``min_ldlj_diff`` floor alone doesn't close this at the smallest peer
+        # groups: found on a real Hub dataset (RoboCOIN/Galbot_G1_fold_clothes_1,
+        # 20 episodes) scored with `--max-episodes 5` or `6` (the "quick preview of a
+        # huge dataset" workflow this flag exists for) -- episode 0's LDLJ sits ~1.2-1.4
+        # nats below the other 4-5 episodes' near-identical values, clearing both
+        # ``jerk_z`` (z=-3.1 to -4.6) and ``min_ldlj_diff``, so it's flagged "much jerkier
+        # than peers". Scored with 8+ episodes instead, several more episodes turn out to
+        # share that same, ordinary LDLJ, and the larger population's own MAD makes the
+        # z-score fall well short of the threshold -- the same "too few peers to know
+        # what's normal" instability as the already-fixed EPITECH-LILLE case, just not
+        # closed by a fixed nat floor alone when the tiny peer group's median/MAD fits
+        # everything but the one episode being tested almost exactly.
         median_ldlj = float(np.median(valid))
         for r in results:
             value = r.metrics.get("ldlj")

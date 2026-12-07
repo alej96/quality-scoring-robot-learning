@@ -1217,6 +1217,69 @@ def test_smoothness_jerkier_than_peers_needs_a_material_ldlj_gap():
     assert any("jerkier than peers" in f.message for f in jerky.flags)
 
 
+def _reach_episode(idx: int, wiggle_amp: float, wiggle_freq: float, wiggle_phase: float) -> Episode:
+    n = 240  # 8s at FPS
+    t = np.linspace(0, 1, n)
+    reach = 50.0 * (1 - np.cos(2 * np.pi * t)) / 2 * np.sin(2 * np.pi * t)
+    wiggle = wiggle_amp * np.sin(wiggle_freq * 2 * np.pi * t + wiggle_phase)
+    action = (reach + wiggle)[:, None]
+    frame_index = np.arange(n)
+    return Episode(
+        index=idx,
+        timestamps=frame_index / FPS,
+        frame_index=frame_index,
+        action=action,
+        state=action.copy(),
+    )
+
+
+def test_smoothness_jerkier_than_peers_needs_enough_peers():
+    # Found on a real Hub dataset (RoboCOIN/Galbot_G1_fold_clothes_1, 20 episodes):
+    # `demoqc score --max-episodes 5` (and `6`) flagged episode 0 "much jerkier than
+    # peers" (z=-4.6 and -3.1), clearing both `jerk_z` and the `min_ldlj_diff` floor
+    # already fixed for the EPITECH-LILLE false positive above -- but `--max-episodes 8`
+    # and up, and the full 20-episode dataset, score it 100.0 with no smoothness flags
+    # at all. The other 4-5 episodes in the tiny peer group happen to share an almost
+    # identical LDLJ, so their median/MAD fits them almost exactly; several more
+    # episodes turn out to share episode 0's own, ordinary LDLJ once more of the
+    # dataset is loaded, and the larger population's own MAD reflects that -- the same
+    # "too few peers to know what's normal" instability as the already-fixed case, not
+    # closed by a fixed nat floor alone when the tiny group's own spread is this tight.
+    tiny_cluster = [_reach_episode(i, 0.3 + 0.02 * i, 5.0, 0.1 * i) for i in range(5)]
+    tiny = Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*tiny_cluster, _reach_episode(5, 1.5, 5.0, 0.0)],
+    )
+    tiny_results = {r.episode_index: r for r in evaluate(tiny)}
+    # with too few peers to trust the population's own spread, the check doesn't run
+    # at all -- no flag, and no ldlj_z metric either, not just a suppressed flag. Fails
+    # without this change (confirmed via `git stash` on just `src/demoqc/checks.py`,
+    # before `min_ldlj_peers` existed): episode 5 gets the exact real false positive,
+    # "much jerkier than peers (smoothness z=-32.3)".
+    for i in range(6):
+        assert "ldlj_z" not in tiny_results[i].metrics, (i, tiny_results[i].metrics)
+        assert "smoothness" not in _checks(tiny_results[i]), tiny_results[i].flags
+
+    # once there are enough peers, a genuinely, drastically jerkier episode is still caught
+    big_cluster = [_reach_episode(i, 0.3 + 0.02 * i, 5.0, 0.1 * i) for i in range(10)]
+    big = Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*big_cluster, _reach_episode(10, 0.3, 20.0, 0.0)],
+    )
+    big_results = {r.episode_index: r for r in evaluate(big)}
+    for i in range(10):
+        assert "smoothness" not in _checks(big_results[i]), big_results[i].flags
+    jerky = big_results[10]
+    assert jerky.metrics["ldlj_z"] < Config().jerk_z
+    assert any("jerkier than peers" in f.message for f in jerky.flags)
+
+
 def _gripper_snap_dataset() -> Dataset:
     """A synthetic dataset with five normal, continuously-moving joint dims plus a
     gripper dim that sits at a steady setpoint with small encoder jitter for almost
