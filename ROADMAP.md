@@ -9,6 +9,54 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix the "jerkier than peers" (`ldlj_z`) smoothness flag firing on too small a peer
+      group to trust its own median/MAD, even with the existing `min_ldlj_diff` floor.**
+      Found by running `demoqc score --max-episodes N` for several small `N` against a
+      real Hub dataset beyond the existing validation set
+      (`RoboCOIN/Galbot_G1_fold_clothes_1`, 20 episodes, found via
+      `list_datasets(filter="LeRobot", sort="downloads")`): `--max-episodes 5` and `6`
+      both flagged episode 0 "much jerkier than peers" (z=-4.6 and z=-3.1), while
+      `--max-episodes 7` and up, and the full 20-episode dataset, score it 100.0 with no
+      `smoothness` flags at all -- the exact "same episode, different score depending on
+      how many happened to be loaded" instability the 2026-11-19 `min_ldlj_diff` fix
+      (found on `EPITECH-LILLE/eval_training`) already targeted, just not fully closed by
+      a fixed nat floor alone. Root cause: with only 4-5 other episodes in the peer group,
+      their median/MAD can fit everything *but* the one episode being tested almost
+      exactly (confirmed directly: episode 0's LDLJ sits ~1.2-1.4 nats below the other 4-5
+      episodes' near-identical values at `--max-episodes 5`/`6`, clearing both `jerk_z`
+      and `min_ldlj_diff`), while several more episodes turn out to share that same,
+      ordinary LDLJ once 7+ are loaded, so the larger population's own MAD reflects it and
+      the z-score falls well short of the threshold -- a problem of too little data to
+      know what's normal, not an insufficiently strict floor. Fixed by adding
+      `Config.min_ldlj_peers` (10, new in `Config`) and gating the whole `ldlj_z` branch of
+      `check_relative` on `len(valid) >= cfg.min_ldlj_peers` instead of the old hard-coded
+      `>= 5` -- below that, the check is skipped entirely (no flag and no `ldlj_z` metric
+      at all), the same "silently skipped below 5" contract `check_relative` already has
+      for the `length` check and for needing 5+ results to run at all, just raised to a
+      count where a real dataset's own MAD has actually been observed to stabilize. New
+      `tests/test_checks.py::test_smoothness_jerkier_than_peers_needs_enough_peers` builds
+      a 6-episode synthetic dataset by hand (5 episodes a tight variation on the same
+      reach motion, one moderately jerkier episode whose gap/z clear both existing
+      thresholds under the old 5-peer minimum) and asserts no episode gets an `ldlj_z`
+      metric or a `smoothness` flag, plus an 11-episode dataset (10-episode tight cluster
+      plus one genuinely, drastically jerkier episode) asserting the real outlier is still
+      caught once there are enough peers; the first assertion fails without this change
+      (confirmed via `git stash` on just `src/demoqc/checks.py` -- episode 5 gets the
+      exact real false positive, "much jerkier than peers (smoothness z=-32.3)").
+      Validated on the real dataset: `demoqc score RoboCOIN/Galbot_G1_fold_clothes_1
+      --max-episodes 5` (and `6`) now scores 100.0 with no flags, matching
+      `--max-episodes 7`/`8`/`20`'s already-clean result instead of disagreeing with it.
+      Re-ran the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got byte-identical mean scores
+      and flag counts to every prior Log entry on all five (97.1 / 92.9 / 92.2 / 99.2 /
+      95.2) -- `shylee/so100_cube`'s and `jccj/so100_block_in_cup`'s own real `ldlj_z`
+      true positives are unaffected, since both have 50-200 episodes, well clear of the
+      new 10-peer minimum. Also re-ran `EPITECH-LILLE/eval_training` at both
+      `--max-episodes 20` and `40` (the dataset behind the original `min_ldlj_diff` fix)
+      and got the same already-fixed mean scores as before (99.3 / 98.5), confirming this
+      builds on that fix rather than reopening it. Also ran `pytest -m network`: all
+      network tests pass.
 - [x] **Fix `check_smoothness` flagging a scripted/simulated policy's identical episode-
       start settling motion as an abrupt action jump, on every episode of the dataset.**
       Found by scanning real Hub datasets beyond the existing validation set (`list_datasets
@@ -2908,3 +2956,9 @@ Work top-down through **Next up**. Each item should ship in one focused session
   18/20 requested episodes with 3 bogus `metadata` errors -> mean 99.4 over the correct
   20/20 episodes, 0 `metadata` flags). See the "Next up" entry for the full root cause and
   validation details.
+- 2026-12-07: Fixed the "jerkier than peers" (`ldlj_z`) smoothness flag firing on a peer
+  group too small (5-6 episodes) for its own median/MAD to be trustworthy, even past the
+  existing `min_ldlj_diff` floor -- found on `RoboCOIN/Galbot_G1_fold_clothes_1` scored with
+  `--max-episodes 5`/`6` (mean 100.0 -> still 100.0, now agreeing with `--max-episodes
+  7`/`8`/`20`'s already-clean result instead of disagreeing with it). See the "Next up"
+  entry for the full root cause and validation details.

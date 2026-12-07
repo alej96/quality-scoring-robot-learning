@@ -322,8 +322,9 @@ requested.
 Checks and thresholds are relative to whatever is loaded (see "Configurable thresholds"
 above), so a score or flag computed from a small `--episodes` subset is relative to that
 subset, not the full dataset, and can differ slightly from a full-dataset run; checks that
-need 5+ episodes (`length`, smoothness/sync outlier comparisons) are silently skipped
-below that.
+need 5+ episodes (`length`, sync outlier comparisons) are silently skipped below that, and
+the "jerkier than peers" (`ldlj_z`) smoothness comparison needs 10+ (`min_ldlj_peers`), since
+fewer peers aren't enough for their own median/MAD to be trustworthy.
 
 ## Frame-level video checks (`--decode-video`)
 
