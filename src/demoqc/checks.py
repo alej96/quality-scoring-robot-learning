@@ -100,6 +100,10 @@ class Config:
     # defect, once it's "big" there in at least start_transient_min_frac of the episodes
     start_transient_min_frac: float = 0.9  # see start_transient_window_frames; see also
     # _dataset_wide_start_transient_dims
+    shared_value_prefix_tol: float = 1e-3  # a dim's leading run of frames counts as a
+    # dataset-wide shared (scripted) trajectory prefix if its raw value stays within this
+    # fraction of the dim's own scale across start_transient_min_frac of the episodes --
+    # see _dataset_wide_shared_value_prefix_frames
     quaternion_norm_tol: float = 0.05  # a candidate group of 4 action dims (by feature name)
     # is only trusted as a real unit quaternion if its dataset-wide sum-of-squares stays
     # within this of 1.0 -- rejects a false grouping from naming coincidence alone
@@ -216,6 +220,11 @@ class DatasetContext:
     # "big" in nearly every episode of the dataset -- a scripted/simulated policy resetting
     # to the same pose before each recording, not an individual demo's jerky start -- see
     # _dataset_wide_start_transient_dims
+    shared_prefix_frames: dict[str | None, np.ndarray] = field(default_factory=dict)  # per-
+    # task (None if the dataset has no per-episode task string) dict of per-dim leading-
+    # frame counts whose raw action value is shared within that task group (a scripted
+    # multi-phase controller's deterministic lead-in, released at a per-episode-varying
+    # magnitude) -- see _dataset_wide_shared_value_prefix_frames
     stale_state_baseline: float = 0.0  # dataset's own median per-episode stale-state fraction;
     # some robots (e.g. a humanoid whose chassis/arm state publishes slower than the logging
     # fps) hold observation.state for a frame or two on every episode as a hardware artifact,
@@ -262,6 +271,7 @@ class DatasetContext:
             dead_cameras=_dead_dataset_wide_cameras(ds.episodes, cfg),
         )
         actions = [e.action for e in ds.episodes if e.action is not None and len(e.action) > 1]
+        tasks = [e.task for e in ds.episodes if e.action is not None and len(e.action) > 1]
         if not actions:
             return cls(
                 fps=ds.fps,
@@ -335,6 +345,9 @@ class DatasetContext:
             cfg.start_transient_window_frames,
             cfg.start_transient_min_frac,
         )
+        shared_prefix_frames = _dataset_wide_shared_value_prefix_frames(
+            actions, tasks, scale, cfg.start_transient_min_frac, cfg.shared_value_prefix_tol
+        )
         idle_speed = cfg.idle_fraction_of_p75 * p75
         stale_fracs = [
             float(_stale_mask(e.action, e.state, scale, idle_speed, ds.fps).mean())
@@ -356,6 +369,7 @@ class DatasetContext:
             quaternion_groups=quaternion_groups,
             half_quaternion_groups=half_quaternion_groups,
             start_transient_dims=start_transient_dims,
+            shared_prefix_frames=shared_prefix_frames,
             stale_state_baseline=stale_state_baseline,
             sync_corr_baseline=sync_corr_baseline,
             **video_ctx,
@@ -1220,6 +1234,114 @@ def _suppress_start_transient(
         big[:w, d] = False
 
 
+def _shared_value_prefix_for_group(
+    actions: list[np.ndarray],
+    scale: np.ndarray,
+    min_frac: float,
+    tol_frac: float,
+) -> np.ndarray:
+    """Per-dim count of leading frames, from episode start, whose raw action *value*
+    (not step) is nearly identical -- within ``tol_frac * scale[d]`` -- across at least
+    ``min_frac`` of ``actions``. Skipped (all zero) below 5 qualifying episodes, the same
+    floor used by the other dataset-wide baselines. See
+    ``_dataset_wide_shared_value_prefix_frames``, which groups episodes by task before
+    calling this.
+    """
+    n_dims = scale.shape[0]
+    qualifying = [a for a in actions if len(a) > 0]
+    if len(qualifying) < 5:
+        return np.zeros(n_dims, dtype=np.int64)
+    n_total = len(qualifying)
+    max_len = max(len(a) for a in qualifying)
+    stacked = np.full((n_total, max_len, n_dims), np.nan)
+    for i, a in enumerate(qualifying):
+        stacked[i, : len(a)] = a
+    valid_count = np.isfinite(stacked).sum(axis=0)
+    enough = valid_count >= min_frac * n_total
+    value_range = np.nanmax(stacked, axis=0) - np.nanmin(stacked, axis=0)
+    tol = tol_frac * np.where(np.isfinite(scale), scale, 0.0)[None, :]
+    shared = enough & np.isfinite(value_range) & (value_range <= tol)
+    prefix_len = np.zeros(n_dims, dtype=np.int64)
+    for d in range(n_dims):
+        diverge = np.flatnonzero(~shared[:, d])
+        prefix_len[d] = int(diverge[0]) if len(diverge) else max_len
+    return prefix_len
+
+
+def _dataset_wide_shared_value_prefix_frames(
+    actions: list[np.ndarray],
+    tasks: list[str | None],
+    scale: np.ndarray,
+    min_frac: float,
+    tol_frac: float,
+) -> dict[str | None, np.ndarray]:
+    """Per-task dict of the per-dim leading-frame counts from ``_shared_value_prefix_for_group``,
+    grouping episodes by ``Episode.task`` before comparing them.
+
+    Found on a real Hub dataset (``lerobot/metaworld_mt50``, a MuJoCo MetaWorld benchmark
+    recorded from a scripted multi-phase policy, with a per-episode language ``task``
+    string naming which of its 50 tasks that episode is): 20/20 episodes of one task have a
+    byte-identical action trajectory on the `x`/`y` end-effector dims through step-index
+    46 -- not just a frozen hold, but the whole scripted reach-and-settle motion up to that
+    point, confirmed directly frame by frame -- then jump to the task's actual (randomised)
+    target at step-index 46/47, exactly the already-handled "scripted controller resets
+    before snapping to the real target" signature (see
+    ``_dataset_wide_start_transient_dims``), just with the release 19-47 frames into the
+    episode instead of in the first few, and with a per-episode release *magnitude* that
+    depends on the randomised target rather than being itself consistent across episodes.
+    That second difference is why the existing, magnitude-threshold-based detector misses
+    it: only 6/20 episodes happened to have a release large enough to exceed
+    ``spike_factor * step_p99``, so requiring ``min_frac`` of episodes to have a *big* step
+    there (as the existing check does) falls well short even though literally every episode
+    shares the identical lead-in and the identical release *position* -- the same "flagged
+    only because of how the threshold happens to land" instability already guarded against
+    elsewhere (``min_ldlj_diff``, ``stale_state_baseline``). Matching on the shared raw
+    *value* up to that point, rather than on the release step's magnitude, catches this
+    regardless of how large any one episode's release happens to be.
+
+    Grouping by task matters because each of this dataset's 50 tasks has its own scripted
+    trajectory: comparing across the whole, multi-task dataset at once (as a first version
+    of this fix did) never finds a value shared by ``min_frac`` of *all* episodes, so it
+    only ever helped on a single-task subset (e.g. ``--max-episodes 20`` happening to land
+    on one task) and was a no-op on the full, 50-task dataset -- confirmed directly: byte-
+    identical mean score and flag count on a 200-episode run with and without task
+    grouping. A dataset with no per-episode task string (``Episode.task`` is ``None`` for
+    every episode, true of most LeRobot datasets) falls into one ``None`` group containing
+    every episode, identical to comparing across the whole dataset.
+
+    Anchored at episode start for the same reason as the magnitude-based check: it is the
+    one span every episode of a task can be compared at regardless of its own length. A
+    real dataset where every episode happens to begin at the same calibrated rest pose
+    (common for a physical arm) would need every one of those frames to be essentially
+    bit-identical across at least ``min_frac`` of the group to match at all -- ordinary
+    sensor noise, encoder jitter and human-to-human variation make that this exact for real
+    recorded data, so this is specific to a replayed/scripted trajectory, not an artifact of
+    a dataset that merely starts from a similar pose.
+    """
+    groups: dict[str | None, list[np.ndarray]] = {}
+    for action, task in zip(actions, tasks, strict=True):
+        if action is None or len(action) == 0:
+            continue
+        groups.setdefault(task, []).append(action)
+    result: dict[str | None, np.ndarray] = {}
+    for task, group in groups.items():
+        prefix = _shared_value_prefix_for_group(group, scale, min_frac, tol_frac)
+        if prefix.any():
+            result[task] = prefix
+    return result
+
+
+def _suppress_shared_value_prefix(big: np.ndarray, prefix_frames: np.ndarray) -> None:
+    """Clear every big-step flag within the dataset-wide shared leading trajectory
+    identified by ``_dataset_wide_shared_value_prefix_frames``, including the step that
+    exits it. A later jump on the same dim, once the episode has diverged from the shared
+    lead-in, is unaffected. Mutates ``big`` in place.
+    """
+    for d in np.flatnonzero(prefix_frames > 0):
+        w = min(int(prefix_frames[d]), len(big))
+        big[:w, d] = False
+
+
 def _speed(action: np.ndarray, scale: np.ndarray, fps: float) -> np.ndarray:
     """RMS speed across (scaled) action dims, one value per transition.
 
@@ -1594,6 +1716,9 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
         )
     if ctx.start_transient_dims is not None and ctx.start_transient_dims.any():
         _suppress_start_transient(big, ctx.start_transient_dims, cfg.start_transient_window_frames)
+    task_prefix_frames = ctx.shared_prefix_frames.get(ep.task)
+    if task_prefix_frames is not None:
+        _suppress_shared_value_prefix(big, task_prefix_frames)
     any_big = big.any(axis=1)
     # a glitch is a large step immediately reversed by a large step on the same dim. This
     # must run on the *un-bridged* big frames: bridging below fills in frames whose own
