@@ -887,6 +887,127 @@ def test_smoothness_keeps_an_inconsistent_start_jump_flagged():
         assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
 
 
+def _scripted_mid_episode_release_dataset() -> Dataset:
+    """A synthetic dataset with a dim held at an identical, dataset-wide shared value for
+    the first 50 frames of literally every episode, then released into ordinary motion --
+    but with a *per-episode-varying* release magnitude, only some of which happens to be
+    large enough to cross the dataset's own spike threshold.
+
+    Found on a real Hub dataset (``lerobot/metaworld_mt50``, a MuJoCo MetaWorld benchmark
+    recorded from a scripted multi-phase policy): scoring the first 20 episodes (all the
+    same task) with ``--max-episodes 20`` carried a `smoothness` "1 abrupt action jump(s)"
+    flag on 6/20 episodes (mean score 96.0) -- every one of the 20 episodes has a byte-
+    identical action trajectory through step-index 46 (not just a frozen hold, the whole
+    scripted reach), then jumps to the task's actual randomised target, but only 6/20
+    episodes' jump happened to be large enough to exceed ``spike_factor * step_p99``. The
+    existing ``_dataset_wide_start_transient_dims`` check requires ``min_frac`` of episodes
+    to have a *big* step at that position, which this dataset falls well short of (30%),
+    even though literally all 20 share the identical lead-in and release position.
+
+    Mirrors ``_scripted_start_transient_dataset``'s normal, idx-phase-shifted sine for the
+    second (unaffected) dim and for the affected dim's motion after the release, so the
+    dataset's own ``step_p99`` reflects ordinary continuous motion, not the one-off release
+    step; 300 frames/episode keeps that one step well under 1% of the dataset's total
+    steps.
+    """
+    n = 300
+    t = np.arange(n)
+    n_clean = 20
+    # 6/20 (30%) get a release large enough to cross the spike threshold on their own --
+    # the exact fraction found on the real dataset -- the rest get a small one that never
+    # would, even without this fix.
+    big_release_idx = {0, 5, 12, 13, 16, 18}
+
+    def active_dims(idx: int, release: float) -> np.ndarray:
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        d0 = np.zeros(n)
+        tail = t >= 50
+        d0[tail] = release + 3.0 * np.sin(2 * np.pi * 0.9 * (t[tail] - 50) / n + 0.05 * idx)
+        return np.stack([d0, d1], axis=1)
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    clean = [
+        episode(i, active_dims(i, 6.0 if i in big_release_idx else 0.05)) for i in range(n_clean)
+    ]
+
+    # the same shared lead-in and release position, plus a genuine, unrelated jump well
+    # after the episode has settled into its own motion -- must still be caught
+    extra = active_dims(n_clean, 6.0)
+    extra[150:, 1] += 3.0
+    extra_ep = episode(n_clean, extra)
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, extra_ep],
+    )
+
+
+def test_smoothness_ignores_a_scripted_mid_episode_release_of_varying_magnitude():
+    results = {r.episode_index: r for r in evaluate(_scripted_mid_episode_release_dataset())}
+
+    for i in range(20):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+    # a genuine jump well after the episode has settled is still flagged
+    assert results[20].metrics["jumps"] == 1
+
+
+def test_shared_value_prefix_is_scoped_per_task():
+    """The shared-prefix detector must compare episodes within the same task, not across
+    the whole dataset -- found while fixing the real ``metaworld_mt50`` dataset (50
+    distinct tasks, each with its own scripted trajectory): comparing dataset-wide instead
+    never finds a value shared across *all* episodes once more than one task's episodes
+    are loaded together, so a per-task-aware comparison is required for the fix to help at
+    anything beyond a single-task subset. Two task groups here share a dim held at two
+    *different* positions/durations -- if grouping leaked across tasks, neither group's
+    episodes would end up with a matching-enough shared value and both would stay flagged.
+    """
+    n = 300
+    t = np.arange(n)
+    n_per_task = 8
+
+    def task_a_episode(idx: int) -> Episode:
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        d0 = np.zeros(n)
+        tail = t >= 20
+        d0[tail] = 6.0 + 3.0 * np.sin(2 * np.pi * 0.9 * (t[tail] - 20) / n + 0.05 * idx)
+        act = np.stack([d0, d1], axis=1)
+        return Episode(
+            index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy(), task="a"
+        )
+
+    def task_b_episode(idx: int) -> Episode:
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        d0 = np.full(n, 2.0)
+        tail = t >= 60
+        d0[tail] = 2.0 - 6.0 + 3.0 * np.sin(2 * np.pi * 0.9 * (t[tail] - 60) / n + 0.05 * idx)
+        act = np.stack([d0, d1], axis=1)
+        return Episode(
+            index=idx + n_per_task,
+            timestamps=t / FPS,
+            frame_index=t,
+            action=act,
+            state=act.copy(),
+            task="b",
+        )
+
+    episodes = [task_a_episode(i) for i in range(n_per_task)] + [
+        task_b_episode(i) for i in range(n_per_task)
+    ]
+    ds = Dataset(
+        root=Path("."), fps=float(FPS), codebase_version="v3.0", robot_type=None, episodes=episodes
+    )
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(2 * n_per_task):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+
 def _noise_dominated_dim_dataset() -> Dataset:
     """A synthetic dataset with five normal, actively-moving joint dims plus one dim that
     sits almost frozen for the whole dataset (like a torso/neck joint the task never
