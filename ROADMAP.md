@@ -9,6 +9,82 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a scripted multi-phase policy's mid-episode phase
+      transition as an abrupt action jump, with a per-episode release magnitude too
+      variable to be caught by the existing magnitude-threshold start-transient check.**
+      Found by scanning real Hub datasets beyond the existing validation set
+      (`list_datasets(filter="LeRobot", sort="downloads")`, then `demoqc score
+      --max-episodes 20` on each): `lerobot/metaworld_mt50` (a MuJoCo MetaWorld benchmark
+      recorded from a scripted multi-phase policy) carried a `smoothness` "1 abrupt action
+      jump(s)" flag on 6/20 episodes (mean score 96.0), on a dataset whose other checks
+      looked clean. Per-frame inspection of the flagged episodes (all the same task, the
+      first 20 episodes loaded) found the cause: every one of the 20 episodes has a
+      byte-identical action trajectory on the end-effector `x`/`y` dims through step-index
+      46 (not just a frozen hold -- the whole scripted reach-and-settle motion up to that
+      point, confirmed directly frame by frame), then jumps to the task's actual
+      (randomised) target at step-index 46/47 -- exactly the already-handled "scripted
+      controller resets before snapping to the real target" signature
+      (`_dataset_wide_start_transient_dims`, 2026-12-04), just released 19-47 frames into
+      the episode instead of in the first few, and with a release *magnitude* that depends
+      on the randomised target rather than being itself consistent across episodes. That
+      second difference is why the existing, magnitude-threshold-based detector (requiring
+      `min_frac` of episodes to have a *big* step at the same position) missed it: only
+      6/20 episodes' release happened to be large enough to exceed `spike_factor *
+      step_p99`, well short of the 90% floor, even though literally all 20 share the
+      identical lead-in and release position -- the same "flagged only because of how a
+      threshold happens to land" instability already guarded against elsewhere
+      (`min_ldlj_diff`, `stale_state_baseline`), just not yet extended to this check. Fixed
+      by adding `checks._dataset_wide_shared_value_prefix_frames` (called from
+      `DatasetContext.build` alongside the existing start-transient check): per episode
+      *task* group (grouped by each episode's own `Episode.task` string, falling back to
+      one group for every episode on a dataset with no task labels -- true of most LeRobot
+      datasets), finds each dim's leading run of frames whose raw action *value* (not
+      step) stays within `Config.shared_value_prefix_tol` (0.1% of the dim's own scale) of
+      every other qualifying episode in that group; `check_smoothness` then clears every
+      big-step flag inside that shared run via the new
+      `checks._suppress_shared_value_prefix`, regardless of how large any one episode's
+      release happens to be, so the detector no longer depends on the release crossing a
+      global magnitude threshold at all. Grouping by task (rather than comparing across
+      the whole dataset, a first version of this fix) turned out to matter directly:
+      MetaWorld MT50 has 50 distinct tasks, each with its own scripted trajectory, so
+      comparing dataset-wide never finds a value shared by 90% of *all* loaded episodes
+      once more than one task's episodes are mixed together -- confirmed directly via
+      `git stash` on just the task-grouping lines: byte-identical mean score and flag count
+      on a 200-episode (4-task) run with and without grouping, i.e. the dataset-wide
+      version only ever helped on a single-task subset. New
+      `tests/test_checks.py::test_smoothness_ignores_a_scripted_mid_episode_release_of_varying_magnitude`
+      (20 clean episodes sharing an identical, dataset-wide value through frame 50, then
+      released at a magnitude that's large enough to cross the spike threshold on only 6 of
+      them -- the exact 30% fraction found on the real dataset -- plus one more episode
+      with the same shared lead-in and a genuine, unrelated jump later in the episode) and
+      `test_shared_value_prefix_is_scoped_per_task` (two task groups sharing a dim held at
+      two *different* positions/durations, confirming neither group's comparison leaks into
+      the other) both fail without this change (confirmed via `git stash` on just
+      `src/demoqc/checks.py` -- the first asserts `1 == 0` on 6 of the 20 "clean" episodes'
+      `jumps`, reproducing the real dataset's false positives exactly; the second asserts
+      `1 == 0` on every episode of both task groups, since without per-task comparison
+      neither group's shared value ever reaches the 90% dataset-wide floor). Validated on
+      the real dataset: `demoqc score lerobot/metaworld_mt50 --max-episodes 20` went from
+      mean 96.0 (`smoothness` x6) to 97.5 (0 `smoothness` flags; the remaining
+      0.925-per-episode cost is an unrelated, genuine `duplicate` near-duplicate flag on 2
+      episodes); re-ran at `--max-episodes 10/30/40/50` (all still inside the same single
+      task, which has 50 episodes) and got 100.0 / 100.0 / 100.0 / 100.0 (previously 98.5 /
+      98.3 / 98.6 / 98.7, each with a growing count of the same spurious flag). Confirmed
+      the fix is genuinely about small/single-task subsets, not a no-op/placebo at scale:
+      at `--max-episodes 200` (4 tasks x 50 episodes), mean score and flag counts are
+      byte-identical before and after (92.3, `smoothness` x111) -- the dataset's own
+      `step_p99`, computed over a more diverse 4-task population, is already high enough
+      there that none of the single task's releases cross the magnitude threshold even
+      without this fix, so there was nothing left for this fix to remove at that scale; the
+      real, demonstrated instability is specifically the small-`--max-episodes`-subset
+      case, the same category of bug as every prior "unstable depending on how many
+      episodes happen to be loaded" fix in this file. Re-ran the full existing validation
+      set (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry (97.1 / 92.9 /
+      92.2 / 99.2 / 95.2), confirming this is a no-op whenever a dataset has no dim with a
+      value shared across 90%+ of a task's episodes for a leading run of frames. Also ran
+      `pytest -m network`: all network tests pass.
 - [x] **Fix the "jerkier than peers" (`ldlj_z`) smoothness flag firing on too small a peer
       group to trust its own median/MAD, even with the existing `min_ldlj_diff` floor.**
       Found by running `demoqc score --max-episodes N` for several small `N` against a
@@ -2961,4 +3037,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   existing `min_ldlj_diff` floor -- found on `RoboCOIN/Galbot_G1_fold_clothes_1` scored with
   `--max-episodes 5`/`6` (mean 100.0 -> still 100.0, now agreeing with `--max-episodes
   7`/`8`/`20`'s already-clean result instead of disagreeing with it). See the "Next up"
+  entry for the full root cause and validation details.
+- 2026-12-08: Fixed `check_smoothness` flagging a scripted multi-phase policy's mid-episode
+  phase transition as an abrupt action jump when the release magnitude varies too much
+  per episode for the existing magnitude-threshold start-transient check to catch -- found
+  on `lerobot/metaworld_mt50` (mean 96.0, `smoothness` x6/20 at `--max-episodes 20` -> mean
+  97.5, 0 `smoothness` flags). Scoped the new check per episode task (`Episode.task`)
+  rather than dataset-wide, since a multi-task dataset like this one never shares a value
+  across *all* loaded episodes once more than one task is mixed in. See the "Next up"
   entry for the full root cause and validation details.
