@@ -9,6 +9,71 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix the structured `action`/`observation.state` reconstruction double-counting a dim
+      declared under two different dotted sub-feature groups.** Found by scanning real Hub
+      datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
+      sort="downloads")`, then `demoqc score --max-episodes 20` on each):
+      `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits` and seven more `unitreerobotics/
+      G1_Dex1_*`/`G1_WBT_*` humanoid datasets have no literal `action`/`observation.state`
+      feature at all, just ~90-100 dotted structured sub-features (the 2026-11-14
+      reconstruction fix's target case) -- and two of those sub-feature groups,
+      `action.lower_body` (hip/knee/ankle joints for both legs plus the waist, 15 dims) and
+      the separate `action.left_leg`/`action.right_leg` (6 dims each), report the exact same
+      12 physical leg joints twice (confirmed directly: `action.lower_body`'s
+      `left_hip_pitch` and `action.left_leg`'s `hip_pitch` are byte-identical,
+      `np.array_equal`, across the whole dataset; `action.pivot`/`action.base_command` turned
+      out to duplicate each other too, though those happen to be unused, always-zero dims on
+      this dataset). `_concat_structured_columns` (added by the 2026-11-14 fix) concatenates
+      every numeric sub-feature in `meta/info.json`'s own order unconditionally, with no
+      notion that two groups can describe the same physical signal -- so the reconstructed
+      action array silently carried each duplicated leg joint twice. This doesn't double
+      `check_smoothness`'s own jump *count* on this particular dataset (its per-frame "is
+      this frame big" reduction is an OR across dims, so a duplicated dim's flag collapses
+      into the same frame as its original -- confirmed directly: mean score and flag counts
+      are byte-identical before/after on every `G1_Dex1`/`G1_WBT` dataset checked), but it
+      does bias every check that *averages* across all action dims toward the duplicated
+      legs: `check_idle`/`check_length`'s RMS speed (`_speed`) counts the same joint's
+      contribution twice relative to every non-duplicated dim, and `dedupe`'s near-duplicate
+      L2 distance over the full action trajectory gives the duplicated legs roughly double
+      weight relative to the arms/grippers -- a real risk of a false near-duplicate flag on
+      a dataset where only the (duplicated) legs happen to move similarly across episodes.
+      Fixed by adding `dataset._dedupe_structured_columns`, called right after each
+      structured column is concatenated: walks the reconstructed matrix left to right (the
+      declared feature order) and drops any column that's an exact, byte-for-byte duplicate
+      of an earlier one, keeping the first occurrence; `load_dataset` now builds
+      `action_names`/`state_names` from the already-deduplicated names directly instead of
+      recomputing them from the full (un-deduplicated) sub-feature list. A warning names
+      each dropped dim and the one it duplicates, the same "say why" pattern as the existing
+      structured-reconstruction and placeholder-feature warnings, instead of silently
+      shrinking the action width with no explanation. New
+      `tests/test_dataset.py::test_duplicate_structured_subfeature_dims_are_dropped_with_a_warning`
+      (a new `duplicate_structured_dim` flag on `tests/conftest.py`'s `write_dataset` adds a
+      third numeric sub-feature, `action.part_a_dup`, byte-identical to an existing
+      `action.part_a` under different per-dim names, reproducing the real dataset's shape)
+      fails without this change (confirmed via `git stash` on just `src/demoqc/dataset.py` --
+      asserts `ds.action_names` has 6 entries and gets 9, the duplicate dims appended rather
+      than dropped). Validated on the real dataset: `demoqc score
+      unitreerobotics/G1_Dex1_Arrange_Surgical_Kits --max-episodes 20` now prints
+      `demoqc: warning: action: 20 structured sub-feature dim(s) duplicate another dim's
+      values and were dropped (...)` (and the matching `observation.state` warning) and
+      loads with 20 fewer action dims (77 instead of 97); mean score and flag counts are
+      unchanged (86.8, `smoothness` x19) for the reason explained above -- this is a
+      correctness fix for the underlying signal (and for any future per-dim check that
+      doesn't happen to OR-reduce across dims), not a false-positive fix for this specific
+      dataset's smoothness flags. Also re-ran `unitreerobotics/G1_Dex1_Hang_Pants
+      --max-episodes 20` (the one dataset in this family with a `duplicate` flag): its
+      near-duplicate distance moved only slightly (0.739 -> 0.741) and the flag is unchanged,
+      confirming this particular flag was never resting on the duplicated-dim bias. Re-ran
+      the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got byte-identical mean scores and
+      flag counts to every prior Log entry (97.1 / 92.9 / 92.2 / 99.2 / 95.2), confirming
+      this is a no-op whenever a dataset's structured sub-features don't duplicate each
+      other. Also ran `pytest -m network`: all network tests pass.
+      Follow-up: `mliu48/telearms-yam-cube-v5-realistic` (found in the same Hub scan) scores
+      mean 60.0 with `duplicate` x13/20 -- worth a closer look to confirm whether that's a
+      genuinely repetitive sim-generated dataset or a real near-duplicate false positive, the
+      next time duplicate detection is revisited.
 - [x] **Fix `check_smoothness` flagging a scripted multi-phase policy's mid-episode phase
       transition as an abrupt action jump, with a per-episode release magnitude too
       variable to be caught by the existing magnitude-threshold start-transient check.**
@@ -3046,3 +3111,13 @@ Work top-down through **Next up**. Each item should ship in one focused session
   rather than dataset-wide, since a multi-task dataset like this one never shares a value
   across *all* loaded episodes once more than one task is mixed in. See the "Next up"
   entry for the full root cause and validation details.
+- 2026-12-09: Fixed the structured `action`/`observation.state` reconstruction
+  double-counting a dim declared under two different dotted sub-feature groups (e.g.
+  `action.lower_body` and `action.left_leg`/`action.right_leg` reporting the same leg
+  joints twice), found on `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits` and seven more
+  `unitreerobotics/G1_Dex1_*`/`G1_WBT_*` humanoid datasets. `load_dataset` now drops a
+  later sub-feature dim that's byte-identical to an earlier one and warns about it, so
+  `check_idle`/`check_length`'s RMS speed and `dedupe`'s near-duplicate distance no longer
+  over-weight a duplicated signal relative to every other action dim. No-op on every
+  dataset in the existing validation set. See the "Next up" entry for the full root cause
+  and validation details.
