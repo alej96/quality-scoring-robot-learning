@@ -142,6 +142,7 @@ def write_dataset(
     wrapped_names: bool = False,
     omit_action_state: bool = False,
     structured_action_state: bool = False,
+    duplicate_structured_dim: bool = False,
     mixed_dtype_files: bool = False,
     second_camera: bool = False,
     stale_v2x_episode_index: dict[int, int] | None = None,
@@ -166,6 +167,12 @@ def write_dataset(
     ``observation.state`` into ``observation.state.part_a``/``.label`` (a ``string`` dtype
     sub-feature, which should be skipped, not concatenated)/``.part_b``, matching the real
     ``yaak-ai/L2D`` dataset's shape (several numeric sub-features plus string ones).
+    ``duplicate_structured_dim`` (needs ``structured_action_state``) adds one more numeric
+    sub-feature, ``action.part_a_dup``, whose values are byte-identical to ``action.part_a``'s
+    under different per-dim names, matching a real dataset
+    (``unitreerobotics/G1_Dex1_Arrange_Surgical_Kits``) whose ``action.lower_body`` group and
+    separate ``action.left_leg``/``action.right_leg`` groups report the same physical leg
+    joints twice under different structured sub-feature keys.
     ``mixed_dtype_files`` (v3.0 only, needs ``data_files`` > 1) writes the first data file's
     ``action``/``observation.state`` columns as ``float64`` while every other data file keeps
     the usual ``float32``, matching a real dataset
@@ -208,6 +215,8 @@ def write_dataset(
         elif structured_action_state:
             frame_cols["action.part_a"] = list(action[:, :boundary].astype(np.float32))
             frame_cols["action.part_b"] = list(action[:, boundary:].astype(np.float32))
+            if duplicate_structured_dim:
+                frame_cols["action.part_a_dup"] = list(action[:, :boundary].astype(np.float32))
             frame_cols["observation.state.part_a"] = list(state[:, :boundary].astype(np.float32))
             frame_cols["observation.state.label"] = ["dry"] * n
             frame_cols["observation.state.part_b"] = list(state[:, boundary:].astype(np.float32))
@@ -322,6 +331,12 @@ def write_dataset(
             "shape": [len(action_names) - boundary],
             "names": action_names[boundary:],
         }
+        if duplicate_structured_dim:
+            info["features"]["action.part_a_dup"] = {
+                "dtype": "float32",
+                "shape": [boundary],
+                "names": [f"dup_{n}" for n in action_names[:boundary]],
+            }
         info["features"]["observation.state.part_a"] = {
             "dtype": "float32",
             "shape": [boundary],
@@ -411,6 +426,7 @@ def make_dataset(tmp_path):
         wrapped_names: bool = False,
         omit_action_state: bool = False,
         structured_action_state: bool = False,
+        duplicate_structured_dim: bool = False,
         mixed_dtype_files: bool = False,
         second_camera: bool = False,
         stale_v2x_episode_index: dict[int, int] | None = None,
@@ -426,6 +442,7 @@ def make_dataset(tmp_path):
             wrapped_names,
             omit_action_state,
             structured_action_state,
+            duplicate_structured_dim,
             mixed_dtype_files,
             second_camera,
             stale_v2x_episode_index,

@@ -156,6 +156,38 @@ def _concat_structured_columns(
     return list(np.concatenate(parts, axis=1)), used
 
 
+def _dedupe_structured_columns(
+    matrix: np.ndarray, names: list[str]
+) -> tuple[np.ndarray, list[str], list[tuple[str, str]]]:
+    """Drop any column of ``matrix`` that's an exact, byte-for-byte duplicate of an earlier
+    one, keeping the first occurrence (``meta/info.json``'s own feature order).
+
+    A dataset reconstructing action/state from several dotted structured sub-features (see
+    ``_structured_subfeatures``) can declare the same physical signal twice under different
+    sub-feature groups -- found on a real Hub dataset (``unitreerobotics/G1_Dex1_...``, a
+    Unitree G1 humanoid): its ``action.lower_body`` group (hip/knee/ankle joints for both legs
+    plus the waist) and its separate ``action.left_leg``/``action.right_leg`` groups carry
+    byte-identical values for all 12 shared leg joints (confirmed directly:
+    ``action.lower_body``'s ``left_hip_pitch`` and ``action.left_leg``'s ``hip_pitch`` are
+    ``np.array_equal`` across the whole dataset). Concatenating every sub-feature
+    unconditionally counts each duplicated joint twice: a genuine jump on one of those joints
+    gets reported as two separate ``smoothness`` flags (double the penalty for one real
+    event), and ``check_idle``/``check_length``'s RMS speed over all action dims over-weights
+    the duplicated legs relative to every non-duplicated joint. Returns the deduplicated
+    matrix, its matching per-dim names, and the ``(dropped, kept)`` name pairs removed, for a
+    warning naming the collapse.
+    """
+    keep: list[int] = []
+    dropped: list[tuple[str, str]] = []
+    for j in range(matrix.shape[1]):
+        dup_of = next((i for i in keep if np.array_equal(matrix[:, i], matrix[:, j])), None)
+        if dup_of is None:
+            keep.append(j)
+        else:
+            dropped.append((names[j], names[dup_of]))
+    return matrix[:, keep], [names[i] for i in keep], dropped
+
+
 @dataclass
 class Episode:
     index: int
@@ -256,6 +288,8 @@ def load_dataset(
     frames, stale_episode_index_files = _read_frames(path, want, info, extra_columns)
     tasks = _read_tasks(path)
 
+    warnings: list[str] = []
+    structured_names: dict[str, list[str]] = {}
     for col, subkeys in list(structured_subkeys.items()):
         values, used = (
             _concat_structured_columns(frames, subkeys)
@@ -263,15 +297,24 @@ def load_dataset(
             else ([], [])
         )
         if used:
-            frames[col] = values
+            names = _structured_subfeature_names(features, used)
+            matrix, names, dropped = _dedupe_structured_columns(np.stack(values), names)
+            if dropped:
+                examples = ", ".join(f"{d} same as {k}" for d, k in dropped[:5])
+                more = f", +{len(dropped) - 5} more" if len(dropped) > 5 else ""
+                warnings.append(
+                    f"{col}: {len(dropped)} structured sub-feature dim(s) duplicate another "
+                    f"dim's values and were dropped ({examples}{more})"
+                )
+            frames[col] = list(matrix)
             structured_subkeys[col] = used  # only the sub-features actually concatenated
+            structured_names[col] = names
         else:
             # declared in meta/info.json but missing from the actual data schema, or none
             # of it could be read as a consistent numeric array; nothing to synthesize,
             # fall through to the "no action/state feature" warning below
             del structured_subkeys[col]
 
-    warnings: list[str] = []
     if stale_episode_index_files:
         warnings.append(
             f"{len(stale_episode_index_files)} data file(s) had an episode_index column "
@@ -370,12 +413,10 @@ def load_dataset(
         repo_id=repo_id,
         action_names=_flatten_feature_names(features.get("action", {}).get("names"))
         if "action" in features
-        else _structured_subfeature_names(features, structured_subkeys.get("action", [])),
+        else structured_names.get("action"),
         state_names=_flatten_feature_names(features.get("observation.state", {}).get("names"))
         if "observation.state" in features
-        else _structured_subfeature_names(
-            features, structured_subkeys.get("observation.state", [])
-        ),
+        else structured_names.get("observation.state"),
         camera_names=camera_names,
         video_path_template=info.get("video_path"),
         chunks_size=int(info.get("chunks_size", 1000)),

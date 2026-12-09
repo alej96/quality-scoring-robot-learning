@@ -182,6 +182,16 @@ value is missing; duplicate detection in particular is excluded from this rather
 comparing nothing to nothing, which previously flagged nearly every episode of such a
 dataset as an "exact duplicate" of the first one.
 
+Some real datasets go further and declare the *same* physical signal twice under two
+different structured sub-features (e.g. a humanoid's `action.lower_body` group and its
+separate `action.left_leg`/`action.right_leg` groups both carrying the same leg joints).
+Concatenating every sub-feature unconditionally would count each duplicated dim twice in
+the reconstructed array -- doubling a real `smoothness` jump's flag count, and skewing any
+check that averages across all action dims (idle speed, near-duplicate distance) toward the
+duplicated signal. `demoqc` drops a later sub-feature dim that's byte-identical to an
+earlier one (by `meta/info.json`'s own feature order) and prints a warning naming the
+dropped and kept dim, instead of silently double-counting it.
+
 ## A placeholder `action`/`observation.state` feature
 
 Some real datasets (e.g. an egocentric hand-tracking recording) declare a real

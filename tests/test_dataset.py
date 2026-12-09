@@ -167,6 +167,43 @@ def test_structured_action_state_is_concatenated_from_numeric_subfeatures(make_d
     assert ds.state_names == want_names
 
 
+def test_duplicate_structured_subfeature_dims_are_dropped_with_a_warning(make_dataset):
+    # Found scoring a real Hub dataset (unitreerobotics/G1_Dex1_Arrange_Surgical_Kits, a
+    # Unitree G1 humanoid): its meta/info.json has no literal action/observation.state
+    # feature, just dotted structured sub-features (see the test above), and two of those
+    # groups -- action.lower_body (hip/knee/ankle joints for both legs plus the waist) and
+    # the separate action.left_leg/action.right_leg -- report the exact same 12 physical leg
+    # joints twice under different sub-feature keys (confirmed directly: byte-identical
+    # across the whole dataset). Concatenating every numeric sub-feature unconditionally
+    # (the 2026-11-14 fix) counts each duplicated joint twice in the reconstructed action
+    # array: a genuine jump on one of those joints would be reported as two separate
+    # smoothness flags instead of one, and check_idle/check_length's RMS speed over all
+    # action dims over-weights the duplicated legs relative to every non-duplicated joint.
+    # demoqc should drop the later duplicate columns (keeping the first, by meta/info.json's
+    # own feature order) and say so, instead of silently double-counting them.
+    specs = clean_specs(3)
+    ds = load_dataset(
+        make_dataset(specs, structured_action_state=True, duplicate_structured_dim=True)
+    )
+
+    want_names = [f"part_a.{n}" for n in FEATURE_NAMES[:3]] + [
+        f"part_b.{n}" for n in FEATURE_NAMES[3:]
+    ]
+    assert ds.action_names == want_names  # the 3 "part_a_dup" dims are gone, not appended
+    assert ds.state_names == want_names
+    for ep, spec in zip(ds.episodes, specs, strict=True):
+        _, orig_action, orig_state = make_episode(spec)
+        want_action = orig_action.astype(np.float32).astype(np.float64)
+        np.testing.assert_allclose(ep.action, want_action)
+        assert ep.action.shape[1] == len(want_names)
+    assert ds.warnings == [
+        "action: 3 structured sub-feature dim(s) duplicate another dim's values and were "
+        "dropped (part_a_dup.dup_joint_0 same as part_a.joint_0, "
+        "part_a_dup.dup_joint_1 same as part_a.joint_1, "
+        "part_a_dup.dup_joint_2 same as part_a.joint_2)"
+    ]
+
+
 def test_v3_video_spans(make_dataset):
     ds = load_dataset(make_dataset(clean_specs(2)))
     start, end = ds.episodes[0].video_spans["observation.images.top"]
