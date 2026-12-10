@@ -143,6 +143,7 @@ def write_dataset(
     omit_action_state: bool = False,
     structured_action_state: bool = False,
     duplicate_structured_dim: bool = False,
+    duplicate_literal_dim: bool = False,
     mixed_dtype_files: bool = False,
     second_camera: bool = False,
     stale_v2x_episode_index: dict[int, int] | None = None,
@@ -173,6 +174,14 @@ def write_dataset(
     (``unitreerobotics/G1_Dex1_Arrange_Surgical_Kits``) whose ``action.lower_body`` group and
     separate ``action.left_leg``/``action.right_leg`` groups report the same physical leg
     joints twice under different structured sub-feature keys.
+    ``duplicate_literal_dim`` (ignored if ``structured_action_state`` or ``omit_action_state``
+    is set) appends one more ``action``/``observation.state`` dim, named ``dup_joint_0``,
+    whose values are byte-identical to ``joint_0``'s, matching a real dataset
+    (``RoboCOIN/Galbot_G1_load_floor_trash_3``) whose single flat ``action``/
+    ``observation.state`` feature names a mobile-base position dim and a separately-named
+    "velocity" dim that carry the exact same values throughout -- the same defect as
+    ``duplicate_structured_dim`` above, just within a single literal feature instead of split
+    across structured sub-features.
     ``mixed_dtype_files`` (v3.0 only, needs ``data_files`` > 1) writes the first data file's
     ``action``/``observation.state`` columns as ``float64`` while every other data file keeps
     the usual ``float32``, matching a real dataset
@@ -200,6 +209,9 @@ def write_dataset(
         if extra_action_dim:
             extra = np.full((len(action), 1), 1.0) + rng.normal(0, 1e-4, (len(action), 1))
             action = np.hstack([action, extra])
+        if duplicate_literal_dim and not omit_action_state and not structured_action_state:
+            action = np.hstack([action, action[:, :1]])
+            state = np.hstack([state, state[:, :1]])
         n = len(ts)
         file_episode_index = stale_v2x_episode_index.get(ep, ep) if stale_v2x_episode_index else ep
         frame_cols = {
@@ -281,6 +293,9 @@ def write_dataset(
         state_names = [FEATURE_NAMES[i] for i in state_perm]
     else:
         state_names = FEATURE_NAMES
+    if duplicate_literal_dim and not omit_action_state and not structured_action_state:
+        action_names = action_names + ["dup_joint_0"]
+        state_names = state_names + ["dup_joint_0"]
     if grouped_names:
         action_names_out: object = {"motors": action_names}
         state_names_out: object = {"motors": state_names}
@@ -427,6 +442,7 @@ def make_dataset(tmp_path):
         omit_action_state: bool = False,
         structured_action_state: bool = False,
         duplicate_structured_dim: bool = False,
+        duplicate_literal_dim: bool = False,
         mixed_dtype_files: bool = False,
         second_camera: bool = False,
         stale_v2x_episode_index: dict[int, int] | None = None,
@@ -443,6 +459,7 @@ def make_dataset(tmp_path):
             omit_action_state,
             structured_action_state,
             duplicate_structured_dim,
+            duplicate_literal_dim,
             mixed_dtype_files,
             second_camera,
             stale_v2x_episode_index,

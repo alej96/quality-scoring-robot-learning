@@ -204,6 +204,40 @@ def test_duplicate_structured_subfeature_dims_are_dropped_with_a_warning(make_da
     ]
 
 
+def test_duplicate_literal_dim_is_dropped_with_a_warning(make_dataset):
+    # Found scoring a real Hub dataset (RoboCOIN/Galbot_G1_load_floor_trash_3, a wheeled-base
+    # humanoid): unlike the structured-sub-feature case above, this dataset has a literal,
+    # single flat action/observation.state feature -- but its own meta/info.json names list
+    # declares a mobile-base position dim (base_pos_x_m) and a separately-named "velocity" dim
+    # (base_vel_x_m_s) that turn out to carry the exact same recorded values throughout, not an
+    # independent measurement or its derivative (confirmed directly: np.array_equal across the
+    # whole dataset, for both action and observation.state, on 3 separate dim pairs). The
+    # structured-sub-feature dedup fix never runs on a literal feature's own names list, so
+    # these duplicates loaded unnoticed: a genuine jump on one of them would be reported as two
+    # separate smoothness flags instead of one, and check_idle/check_length's RMS speed over
+    # all action dims over-weights the duplicated dim relative to every non-duplicated one.
+    # demoqc should drop the later duplicate dim (keeping the first) and say so, the same as it
+    # already does for the structured case.
+    specs = clean_specs(3)
+    ds = load_dataset(make_dataset(specs, duplicate_literal_dim=True))
+
+    assert ds.action_names == FEATURE_NAMES  # the "dup_joint_0" dim is gone, not appended
+    assert ds.state_names == FEATURE_NAMES
+    for ep, spec in zip(ds.episodes, specs, strict=True):
+        _, orig_action, orig_state = make_episode(spec)
+        want_action = orig_action.astype(np.float32).astype(np.float64)
+        want_state = orig_state.astype(np.float32).astype(np.float64)
+        np.testing.assert_allclose(ep.action, want_action)
+        np.testing.assert_allclose(ep.state, want_state)
+        assert ep.action.shape[1] == len(FEATURE_NAMES)
+    assert ds.warnings == [
+        "action: 1 dim(s) duplicate another dim's values and were dropped "
+        "(dup_joint_0 same as joint_0)",
+        "observation.state: 1 dim(s) duplicate another dim's values and were dropped "
+        "(dup_joint_0 same as joint_0)",
+    ]
+
+
 def test_v3_video_spans(make_dataset):
     ds = load_dataset(make_dataset(clean_specs(2)))
     start, end = ds.episodes[0].video_spans["observation.images.top"]
