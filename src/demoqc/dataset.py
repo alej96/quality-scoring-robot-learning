@@ -156,24 +156,32 @@ def _concat_structured_columns(
     return list(np.concatenate(parts, axis=1)), used
 
 
-def _dedupe_structured_columns(
+def _dedupe_duplicate_columns(
     matrix: np.ndarray, names: list[str]
 ) -> tuple[np.ndarray, list[str], list[tuple[str, str]]]:
     """Drop any column of ``matrix`` that's an exact, byte-for-byte duplicate of an earlier
     one, keeping the first occurrence (``meta/info.json``'s own feature order).
 
-    A dataset reconstructing action/state from several dotted structured sub-features (see
-    ``_structured_subfeatures``) can declare the same physical signal twice under different
-    sub-feature groups -- found on a real Hub dataset (``unitreerobotics/G1_Dex1_...``, a
-    Unitree G1 humanoid): its ``action.lower_body`` group (hip/knee/ankle joints for both legs
-    plus the waist) and its separate ``action.left_leg``/``action.right_leg`` groups carry
-    byte-identical values for all 12 shared leg joints (confirmed directly:
-    ``action.lower_body``'s ``left_hip_pitch`` and ``action.left_leg``'s ``hip_pitch`` are
-    ``np.array_equal`` across the whole dataset). Concatenating every sub-feature
-    unconditionally counts each duplicated joint twice: a genuine jump on one of those joints
+    A dataset can declare the same physical signal twice under two different per-dim names,
+    either split across several dotted structured sub-features (see
+    ``_structured_subfeatures``) or, found later, right there in a single literal ``action``/
+    ``observation.state`` feature's own flat ``names`` list. The structured case: a real Hub
+    dataset (``unitreerobotics/G1_Dex1_...``, a Unitree G1 humanoid)'s ``action.lower_body``
+    group (hip/knee/ankle joints for both legs plus the waist) and its separate
+    ``action.left_leg``/``action.right_leg`` groups carry byte-identical values for all 12
+    shared leg joints (confirmed directly: ``action.lower_body``'s ``left_hip_pitch`` and
+    ``action.left_leg``'s ``hip_pitch`` are ``np.array_equal`` across the whole dataset). The
+    literal case: a real Hub dataset (``RoboCOIN/Galbot_G1_load_floor_trash_3``, a wheeled-base
+    humanoid)'s single flat ``action``/``observation.state`` feature names a mobile-base
+    position dim and a separately-named "velocity" dim (``base_pos_x_m``/``base_vel_x_m_s``,
+    ``base_pos_y_m``/``base_vel_y_m_s``, ``base_orient_quat_z``/``base_vel_angular_z_rad_s``)
+    that turn out to carry the exact same recorded values throughout, not an independent
+    measurement or its derivative -- an apparent recorder/export bug that duplicated a column
+    under a second, mislabeled name. Either way, concatenating/reading every declared dim
+    unconditionally counts each duplicated signal twice: a genuine jump on one of those dims
     gets reported as two separate ``smoothness`` flags (double the penalty for one real
     event), and ``check_idle``/``check_length``'s RMS speed over all action dims over-weights
-    the duplicated legs relative to every non-duplicated joint. Returns the deduplicated
+    the duplicated signal relative to every non-duplicated dim. Returns the deduplicated
     matrix, its matching per-dim names, and the ``(dropped, kept)`` name pairs removed, for a
     warning naming the collapse.
     """
@@ -278,11 +286,14 @@ def load_dataset(
 
     features = info.get("features", {})
     structured_subkeys: dict[str, list[str]] = {}
+    literal_names: dict[str, list[str] | None] = {}
     for col in ("action", "observation.state"):
         if col not in features:
             subkeys = _structured_subfeatures(features, col)
             if subkeys:
                 structured_subkeys[col] = subkeys
+        else:
+            literal_names[col] = _flatten_feature_names(features[col].get("names"))
     extra_columns = [k for subkeys in structured_subkeys.values() for k in subkeys]
 
     frames, stale_episode_index_files = _read_frames(path, want, info, extra_columns)
@@ -298,7 +309,7 @@ def load_dataset(
         )
         if used:
             names = _structured_subfeature_names(features, used)
-            matrix, names, dropped = _dedupe_structured_columns(np.stack(values), names)
+            matrix, names, dropped = _dedupe_duplicate_columns(np.stack(values), names)
             if dropped:
                 examples = ", ".join(f"{d} same as {k}" for d, k in dropped[:5])
                 more = f", +{len(dropped) - 5} more" if len(dropped) > 5 else ""
@@ -314,6 +325,24 @@ def load_dataset(
             # of it could be read as a consistent numeric array; nothing to synthesize,
             # fall through to the "no action/state feature" warning below
             del structured_subkeys[col]
+
+    for col, names in literal_names.items():
+        if not names or col not in frames.columns:
+            continue
+        arr = _stack(frames, col)
+        if arr is None or arr.shape[1] != len(names):
+            continue  # names length disagrees with the actual data; don't guess
+        matrix, deduped_names, dropped = _dedupe_duplicate_columns(arr, names)
+        if not dropped:
+            continue
+        examples = ", ".join(f"{d} same as {k}" for d, k in dropped[:5])
+        more = f", +{len(dropped) - 5} more" if len(dropped) > 5 else ""
+        warnings.append(
+            f"{col}: {len(dropped)} dim(s) duplicate another dim's values and were dropped "
+            f"({examples}{more})"
+        )
+        frames[col] = list(matrix)
+        literal_names[col] = deduped_names
 
     if stale_episode_index_files:
         warnings.append(
@@ -411,11 +440,11 @@ def load_dataset(
         robot_type=info.get("robot_type"),
         episodes=episodes_out,
         repo_id=repo_id,
-        action_names=_flatten_feature_names(features.get("action", {}).get("names"))
-        if "action" in features
+        action_names=literal_names["action"]
+        if "action" in literal_names
         else structured_names.get("action"),
-        state_names=_flatten_feature_names(features.get("observation.state", {}).get("names"))
-        if "observation.state" in features
+        state_names=literal_names["observation.state"]
+        if "observation.state" in literal_names
         else structured_names.get("observation.state"),
         camera_names=camera_names,
         video_path_template=info.get("video_path"),
