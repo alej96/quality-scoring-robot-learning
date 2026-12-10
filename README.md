@@ -192,6 +192,15 @@ duplicated signal. `demoqc` drops a later sub-feature dim that's byte-identical 
 earlier one (by `meta/info.json`'s own feature order) and prints a warning naming the
 dropped and kept dim, instead of silently double-counting it.
 
+A real dataset can carry the same defect even with a perfectly ordinary, literal (not
+structured) `action`/`observation.state` feature: its own `meta/info.json` `names` list can
+name a mobile-base position dim and a separately-named "velocity" dim (e.g.
+`base_pos_x_m`/`base_vel_x_m_s`) that turn out to carry the exact same recorded values
+throughout -- not an independent measurement or its derivative, just a column duplicated
+under a second, mislabeled name. `demoqc` runs the same byte-for-byte dedup on a literal
+feature's own dims, not just on sub-features reconstructed from a structured one, and warns
+the same way.
+
 ## A placeholder `action`/`observation.state` feature
 
 Some real datasets (e.g. an egocentric hand-tracking recording) declare a real

@@ -9,6 +9,59 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix a duplicate `action`/`observation.state` dim going undetected on a dataset with a
+      literal (not structured) feature.** Found by scanning real Hub datasets beyond the
+      existing validation set (`list_datasets(filter="LeRobot", sort="downloads")`, then
+      `demoqc score --max-episodes 20` on each), while first re-checking the `mliu48/
+      telearms-yam-cube-v5-realistic` follow-up noted below (resolved: its `duplicate` flags
+      are genuine byte-identical exact-duplicate episodes -- re-run recordings or re-uploads,
+      not a false positive -- so no fix was needed there). `RoboCOIN/Galbot_G1_load_floor_
+      trash_3` (a wheeled-base humanoid, already in this file's "needs more evidence" follow-
+      up list below with an unresolved `base_orient_quat_z`/`base_vel_angular_z_rad_s`
+      same-scale coincidence) turned out to have the answer: direct per-frame inspection
+      (`np.array_equal` over the whole dataset, not just the two flagged dims) found 3 pairs
+      of exact byte-identical duplicate dims in its single flat `action`/`observation.state`
+      feature -- `base_pos_x_m`/`base_vel_x_m_s`, `base_pos_y_m`/`base_vel_y_m_s`,
+      `base_orient_quat_z`/`base_vel_angular_z_rad_s` -- confirmed across all 63,170 loaded
+      frames of both columns, not a derivative relationship (position vs. its own velocity)
+      as speculated, just a column duplicated verbatim under a second, mislabeled name. The
+      2026-12-09 structured-sub-feature dedup fix (`_dedupe_structured_columns`, now renamed
+      below) only ever ran on sub-features concatenated by `_concat_structured_columns` -- it
+      never touched a literal feature's own `names` list, so this dataset's duplicates loaded
+      completely unnoticed. This doesn't change `check_smoothness`'s own jump *count* on this
+      dataset (its per-frame "is this frame big" reduction is an OR
+      across dims, so a duplicated dim's flag collapses into the same frame as its original
+      -- confirmed directly: mean score and flag counts are byte-identical before/after), but
+      it does bias every check that *averages* across all dims toward the duplicated signal
+      the same way the structured case did, and is confirmed to be a real, non-placebo change
+      here: re-scoring before/after shows `sync_peak_corr` shifting on every one of the 20
+      episodes (e.g. ep 0: 0.7351 -> 0.7494), `sync_lag_frames` flipping on ep 16 (-1.0 ->
+      0.0), and `ldlj` shifting slightly on 3 episodes -- the duplicated base dims were
+      pulling the per-dim cross-correlation and jerk calculations toward themselves. Fixed by
+      generalizing `_dedupe_structured_columns` (renamed `_dedupe_duplicate_columns`, same
+      byte-for-byte-duplicate-column logic) to also run directly on a literal `action`/
+      `observation.state` feature's own stacked columns, immediately after `frames` is read,
+      using the same warning format. New
+      `tests/test_dataset.py::test_duplicate_literal_dim_is_dropped_with_a_warning` (a new
+      `duplicate_literal_dim` flag on `tests/conftest.py`'s `write_dataset` appends a
+      byte-identical `dup_joint_0` dim to both the literal `action` and `observation.state`
+      arrays, reproducing the real dataset's shape) fails without this change (confirmed via
+      `git stash` on just `src/demoqc/dataset.py` -- asserts `ds.action_names`/`state_names`
+      have 6 entries each and gets 7, the duplicate dim appended rather than dropped).
+      Validated on the real dataset: `demoqc score RoboCOIN/Galbot_G1_load_floor_trash_3
+      --max-episodes 20` now prints the two warnings naming all 3 dropped dims for both
+      `action` and `observation.state`; mean score and flag counts are unchanged (93.8,
+      `smoothness` x11) for the OR-reduction reason above, while `sync`/`ldlj` metrics move as
+      described, confirming a real (not placebo) fix. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry (97.1 / 92.9 / 92.2
+      / 99.2 / 95.2), confirming this is a no-op whenever a dataset's literal action/state
+      feature has no duplicate dims. Also ran `pytest -m network`: all network tests pass.
+      Follow-up: the original `base_orient_quat_z`/`base_vel_angular_z_rad_s` "needs more
+      evidence" note is now resolved as a true duplicate-dim case, not a derivative/independent
+      pair; the earlier `torso_joint`/`head_joint` and leg-joint follow-ups on other Unitree/
+      Galbot datasets in this file remain open and unrelated.
 - [x] **Fix the structured `action`/`observation.state` reconstruction double-counting a dim
       declared under two different dotted sub-feature groups.** Found by scanning real Hub
       datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
@@ -70,10 +123,13 @@ Work top-down through **Next up**. Each item should ship in one focused session
       flag counts to every prior Log entry (97.1 / 92.9 / 92.2 / 99.2 / 95.2), confirming
       this is a no-op whenever a dataset's structured sub-features don't duplicate each
       other. Also ran `pytest -m network`: all network tests pass.
-      Follow-up: `mliu48/telearms-yam-cube-v5-realistic` (found in the same Hub scan) scores
-      mean 60.0 with `duplicate` x13/20 -- worth a closer look to confirm whether that's a
-      genuinely repetitive sim-generated dataset or a real near-duplicate false positive, the
-      next time duplicate detection is revisited.
+      Follow-up (resolved 2026-12-10): `mliu48/telearms-yam-cube-v5-realistic` (found in the
+      same Hub scan) scores mean 60.0 with `duplicate` x13/20 -- checked and confirmed genuine:
+      its 7 duplicate groups are exact, byte-identical episodes (e.g. episodes 1/2, 4/5, 7/8,
+      13/14, both members of each pair/trio identical throughout), consistent with re-run or
+      re-uploaded recordings rather than a near-duplicate-detection false positive. No fix
+      needed; see the new "Next up" entry above for what this same re-check did turn up on a
+      different dataset.
 - [x] **Fix `check_smoothness` flagging a scripted multi-phase policy's mid-episode phase
       transition as an abrupt action jump, with a per-episode release magnitude too
       variable to be caught by the existing magnitude-threshold start-transient check.**
@@ -3121,3 +3177,16 @@ Work top-down through **Next up**. Each item should ship in one focused session
   over-weight a duplicated signal relative to every other action dim. No-op on every
   dataset in the existing validation set. See the "Next up" entry for the full root cause
   and validation details.
+- 2026-12-10: Generalized that dedup fix to a literal (not structured) `action`/
+  `observation.state` feature, found on `RoboCOIN/Galbot_G1_load_floor_trash_3` (a
+  wheeled-base humanoid): its own flat `meta/info.json` `names` list declared a base
+  position dim and a separately-named "velocity" dim (`base_pos_x_m`/`base_vel_x_m_s`,
+  etc.) that turn out to be byte-identical duplicates, not a derivative relationship,
+  across all 3 base axes and both `action` and `observation.state`. `load_dataset` now
+  runs the same byte-for-byte dedup directly on a literal feature's own columns, not just
+  on sub-features reconstructed from a structured one. Confirmed non-placebo: `sync`/
+  `ldlj` metrics shift measurably on the real dataset even though its flag counts don't
+  (an OR-reduction coincidence specific to this dataset, not the fix). No-op on every
+  dataset in the existing validation set; `pytest -m network` passes. Also resolved the
+  `mliu48/telearms-yam-cube-v5-realistic` follow-up from the same scan as a genuine
+  exact-duplicate dataset, not a false positive. See the "Next up" entry for full details.
