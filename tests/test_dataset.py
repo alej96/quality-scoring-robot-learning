@@ -378,3 +378,51 @@ def test_hub_download_failure_raises_a_clean_error_not_a_raw_hub_exception(monke
 
     with pytest.raises(FileNotFoundError, match="could not load 'someone/nonexistent'"):
         load_dataset("someone/nonexistent")
+
+
+def test_malformed_info_json_names_the_file(make_dataset):
+    """Found scoring a real Hub dataset (TrossenRoboticsCommunity/trossen_ai_stationary_
+    handover_cube): its meta/info.json was missing a comma between two keys -- invalid
+    JSON outright. json.loads on its own raised 'Expecting \\',\\' delimiter: line 4 column
+    5', a bare parser error with no indication of which file, or even which dataset, it
+    came from; a user hitting this had nothing to go debug or report with."""
+    root = make_dataset(clean_specs(2))
+    info_path = root / "meta" / "info.json"
+    text = info_path.read_text()
+    broken = text.replace('"codebase_version"', '"extra_field": 1\n    "codebase_version"', 1)
+    assert broken != text
+    info_path.write_text(broken)
+
+    with pytest.raises(ValueError, match=r"info\.json: invalid JSON"):
+        load_dataset(root)
+
+
+def test_malformed_v2x_episodes_jsonl_names_the_file(make_dataset):
+    root = make_dataset(clean_specs(2), "v2.1")
+    jsonl_path = root / "meta" / "episodes.jsonl"
+    lines = jsonl_path.read_text().splitlines()
+    jsonl_path.write_text(lines[0][:-1] + "\n" + "\n".join(lines[1:]))
+
+    with pytest.raises(ValueError, match=r"episodes\.jsonl: invalid JSON"):
+        load_dataset(root)
+
+
+def test_malformed_v2x_episodes_stats_jsonl_names_the_file(make_dataset):
+    root = make_dataset(clean_specs(2), "v2.1")
+    jsonl_path = root / "meta" / "episodes_stats.jsonl"
+    lines = jsonl_path.read_text().splitlines()
+    jsonl_path.write_text(lines[0][:-1] + "\n" + "\n".join(lines[1:]))
+
+    with pytest.raises(ValueError, match=r"episodes_stats\.jsonl: invalid JSON"):
+        load_dataset(root)
+
+
+def test_malformed_v2x_tasks_jsonl_names_the_file(make_dataset):
+    root = make_dataset(clean_specs(2), "v2.1")
+    jsonl_path = root / "meta" / "tasks.jsonl"
+    text = jsonl_path.read_text()
+    assert text.rstrip().endswith("}")
+    jsonl_path.write_text(text.rstrip()[:-1] + "\n")
+
+    with pytest.raises(ValueError, match=r"tasks\.jsonl: invalid JSON"):
+        load_dataset(root)

@@ -389,6 +389,15 @@ connection error, ...) with a long, HTTP-flavored message and no `demoqc` contex
 `demoqc: could not load 'user/dataset' from the Hugging Face Hub: ...` error (exit code 2)
 instead of letting it surface as an unhandled multi-frame Python traceback.
 
+## A dataset whose own metadata file is invalid JSON
+
+A real community dataset's `meta/info.json`, `meta/episodes.jsonl`, `meta/episodes_stats.jsonl`
+or `meta/tasks.jsonl` can itself be invalid JSON -- a hand-edited file missing a comma, a
+truncated upload, and so on. `json.loads` on its own raises something like `Expecting ','
+delimiter: line 4 column 5`, with no indication of which file -- or which dataset -- it came
+from. `demoqc` catches this and prints `demoqc: <path>: invalid JSON (...)` (exit code 2)
+naming the exact file, instead of a bare parser error with nothing to go debug or report with.
+
 ## Development
 
 ```bash
