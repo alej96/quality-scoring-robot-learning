@@ -25,6 +25,31 @@ HUB_PATTERNS = ["meta/*", "meta/**", "data/*", "data/**"]
 _FRAME_COLUMNS = ["episode_index", "frame_index", "timestamp", "action", "observation.state"]
 
 
+def _read_json(path: Path) -> dict:
+    """``json.loads`` with the file's path folded into any parse error.
+
+    A real community dataset can ship a hand-edited or truncated metadata file (e.g. a
+    ``meta/info.json`` missing a comma between two keys) that's invalid JSON outright.
+    ``json.JSONDecodeError`` on its own reads as ``Expecting ',' delimiter: line 4 column 5``
+    with no indication of which file, or even which dataset, it came from -- the one thing
+    a user would need to go fix or report it. ``json.JSONDecodeError`` is already a
+    ``ValueError`` subclass, so this still surfaces through the same one-line
+    ``demoqc: ...`` error path as every other load failure; only the message gains context.
+    """
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON ({exc})") from exc
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    """Like ``_read_json``, for a ``.jsonl`` file: one JSON object per non-blank line."""
+    try:
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON ({exc})") from exc
+
+
 def _flatten_feature_names(names: object) -> list[str] | None:
     """Normalize a ``meta/info.json`` feature's ``names`` into a flat, per-dim list.
 
@@ -267,7 +292,7 @@ def load_dataset(
     info_path = path / "meta" / "info.json"
     if not info_path.exists():
         raise FileNotFoundError(f"{info_path} not found; is this a LeRobot dataset?")
-    info = json.loads(info_path.read_text())
+    info = _read_json(info_path)
 
     camera_names = sorted(
         name
@@ -707,7 +732,7 @@ def _read_episode_meta(
     jsonl = root / "meta" / "episodes.jsonl"
     duplicate_indices: list[int] = []
     if jsonl.exists():
-        rows = [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
+        rows = _read_jsonl(jsonl)
         counts = Counter(int(row["episode_index"]) for row in rows)
         duplicate_indices = sorted(idx for idx, n in counts.items() if n > 1)
         dup_set = set(duplicate_indices)
@@ -732,10 +757,7 @@ def _read_v2_episode_stats(
     jsonl = root / "meta" / "episodes_stats.jsonl"
     if not camera_names or not jsonl.exists():
         return out
-    for line in jsonl.read_text().splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
+    for row in _read_jsonl(jsonl):
         stats = row.get("stats") or {}
         cams = {}
         for cam in camera_names:
@@ -758,7 +780,7 @@ def _read_tasks(root: Path) -> dict[int, str]:
         return {int(i): str(t) for t, i in zip(df.index, df["task_index"], strict=True)}
     jsonl = root / "meta" / "tasks.jsonl"
     if jsonl.exists():
-        rows = [json.loads(line) for line in jsonl.read_text().splitlines() if line.strip()]
+        rows = _read_jsonl(jsonl)
         return {int(r["task_index"]): str(r["task"]) for r in rows}
     return {}
 
