@@ -2187,6 +2187,40 @@ Work top-down through **Next up**. Each item should ship in one focused session
       flag counts to the most recent prior Log entries on all five (97.0 / 94.6 / 89.3 /
       99.9 / 95.3), confirming this is a no-op whenever a v2.x dataset's files already agree
       with their own filenames. Also ran `pytest -m network`: all network tests pass.
+- [x] **Name the file when a dataset's own metadata is invalid JSON.** Found by scanning
+      real Hub datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
+      sort="downloads")`, then `demoqc score --max-episodes 20` on each):
+      `TrossenRoboticsCommunity/trossen_ai_stationary_handover_cube` raised `demoqc:
+      Expecting ',' delimiter: line 4 column 5 (char 71)` and nothing else. Root cause:
+      its `meta/info.json` is missing a comma between `"trossen_subversion": "v1.0"` and
+      `"robot_type": ...` -- genuinely invalid JSON, not something `demoqc` can repair --
+      but `dataset.py` called `json.loads` directly at four sites (`meta/info.json`,
+      `meta/episodes.jsonl`, `meta/episodes_stats.jsonl`, `meta/tasks.jsonl`) with no
+      `try`/`except`, so the bare `json.JSONDecodeError` (a `ValueError` subclass, so it
+      was already caught by the CLI's generic load-error handler and printed as a clean
+      one-liner, exit code 2 -- no traceback) carried nothing to say which file, or even
+      which dataset, was broken. Fixed by adding `dataset._read_json`/`_read_jsonl`
+      (`json.loads` wrapped in a `try`/`except json.JSONDecodeError` that re-raises a
+      `ValueError` naming the exact file path alongside the original parser message) and
+      routing all four call sites through them, the same "say why, name the file" pattern
+      already used for a mistyped/unreachable Hub repo id and a stale v2.x `episode_index`.
+      New `tests/test_dataset.py::test_malformed_info_json_names_the_file`,
+      `test_malformed_v2x_episodes_jsonl_names_the_file`,
+      `test_malformed_v2x_episodes_stats_jsonl_names_the_file` and
+      `test_malformed_v2x_tasks_jsonl_names_the_file` (each corrupts one metadata file of a
+      synthetic dataset from `tests/conftest.py`'s `make_dataset` into invalid JSON) all
+      fail without this change (confirmed via `git stash` on just `src/demoqc/dataset.py` --
+      each gets a bare `Expecting ','...`/`Expecting value...` message with no file name,
+      not matching the new `<file>: invalid JSON` pattern). Validated on the real dataset:
+      `demoqc score TrossenRoboticsCommunity/trossen_ai_stationary_handover_cube
+      --max-episodes 5` now prints `demoqc: .../meta/info.json: invalid JSON (Expecting ','
+      delimiter: line 4 column 5 (char 71))`, exit code 2 preserved. Re-ran the full
+      existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got byte-identical mean scores and
+      flag counts to every prior Log entry on all five (97.1 / 92.9 / 92.2 / 99.2 / 95.2),
+      confirming this is a no-op whenever a dataset's own metadata is valid JSON. Also ran
+      `pytest -m network`: all network tests pass.
 
 ## Needs the owner
 
@@ -3190,3 +3224,10 @@ Work top-down through **Next up**. Each item should ship in one focused session
   dataset in the existing validation set; `pytest -m network` passes. Also resolved the
   `mliu48/telearms-yam-cube-v5-realistic` follow-up from the same scan as a genuine
   exact-duplicate dataset, not a false positive. See the "Next up" entry for full details.
+- 2026-12-11: Fixed a bare, file-less `demoqc: Expecting ',' delimiter: ...` error when a
+  dataset's own `meta/info.json`/`episodes.jsonl`/`episodes_stats.jsonl`/`tasks.jsonl` is
+  invalid JSON (found on `TrossenRoboticsCommunity/trossen_ai_stationary_handover_cube`,
+  whose `info.json` is missing a comma). `dataset._read_json`/`_read_jsonl` now wrap every
+  `json.loads` call site and re-raise with the file's path folded into the message. No-op
+  on every dataset in the existing validation set; `pytest -m network` passes. See the
+  "Next up" entry for full details.
