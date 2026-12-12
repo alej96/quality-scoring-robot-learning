@@ -2221,6 +2221,53 @@ Work top-down through **Next up**. Each item should ship in one focused session
       flag counts to every prior Log entry on all five (97.1 / 92.9 / 92.2 / 99.2 / 95.2),
       confirming this is a no-op whenever a dataset's own metadata is valid JSON. Also ran
       `pytest -m network`: all network tests pass.
+- [x] **Fix `check_gripper_chatter` flagging a frozen, unused bimanual side's gripper dim
+      as rapid toggling.** Found by scanning real Hub datasets beyond the existing
+      validation set (`list_datasets(filter="LeRobot", sort="downloads")`, then `demoqc
+      score --max-episodes 20` on each): `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod` (a
+      single-arm task on a dual-arm robot, mean score 89.7) carried a `gripper_chatter`
+      flag on 13/20 episodes, every single one on `left_gripper_open` (never on
+      `right_gripper_open`, the arm actually doing the pick). Direct inspection of the raw
+      values found the cause: `left_gripper_open` never leaves `{1004, 1005}` across any
+      of the 20 episodes loaded -- pure sensor-quantization noise on a gripper this task
+      never actuates -- while `right_gripper_open` ranges over 61-1004 with 400+ distinct
+      values. Root cause: `check_gripper_chatter`'s per-episode "barely moved" exclusion
+      (`span < gripper_active_frac * ctx.action_scale[dim]`) compares an episode's own
+      value span against *this same dim's own* dataset-wide robust scale -- which
+      degenerates for a dim whose entire range *is* its own noise floor: the dataset-wide
+      scale (0.102, a raw-value std dominated entirely by the rare 1004/1005 flips) ends
+      up on the same tiny order as the noise itself, so every episode's minimum-possible
+      nonzero span (1.0, since it contains at least one 1004 and one 1005 frame) always
+      clears the threshold -- no value of `gripper_active_frac` fixes this, since the
+      comparison is self-referential. `_unused_side_dims` (2026-11-25, built for the
+      matching frozen arm/eef dims on this exact dataset family) already correctly
+      identifies `left_gripper_open` as unused (its scale sits ~6800x below
+      `right_gripper_open`'s, confirmed directly, the same signature as the other frozen
+      "left_*" dims), but `check_gripper_chatter` never consulted it -- only `step_p99`
+      did. Fixed by filtering `ctx.gripper_chatter_dims` to drop any dim in
+      `unused_side_dims`, computed once in `DatasetContext.build` right alongside the
+      existing `step_p99` exclusion. New
+      `tests/test_checks.py::test_gripper_chatter_ignores_a_frozen_unused_side_gripper_but_still_catches_real_chatter`
+      (a bimanual synthetic dataset: the existing 6 action dims renamed `right_*` with one
+      episode's `gripper` given real injected chatter, plus 5 new frozen `left_*` dims
+      including a `left_gripper` with isolated single-frame quantization-style blips)
+      fails without this change (confirmed via `git stash` on just `src/demoqc/checks.py`
+      -- asserts `gripper_chatter` doesn't fire on any episode but `left_gripper`'s noise
+      flags 11 of the 12). Validated on the real dataset: `demoqc score
+      RoboCOIN/AI2_Alphabot_2_pick_stirring_rod --max-episodes 20` went from mean 89.7
+      (`gripper_chatter` x13, `smoothness` x5) to mean 98.5 (`smoothness` x5, 0
+      `gripper_chatter` flags) -- every removed flag was on `left_gripper_open`, the
+      genuine `smoothness` flags are untouched. Re-ran `RoboCOIN/AI2_Alphabot_2_package_fruit`,
+      `_stamp_document`, `_insert_water_pipe` and `_sort_garbage_bag_and_box` (the other
+      datasets `_unused_side_dims` was built/validated on) and got the same mean
+      scores/flag counts as before this change on all four (98.2 / 100.0 / 99.1 / 98.8, no
+      `gripper_chatter` flags either before or after), confirming this only removes the one
+      artifact it targets. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry on all five
+      (97.1 / 92.9 / 92.2 / 99.2 / 95.2), confirming this is a no-op whenever a dataset has
+      no unused-side gripper dim. Also ran `pytest -m network`: all network tests pass.
 
 ## Needs the owner
 
@@ -3231,3 +3278,13 @@ Work top-down through **Next up**. Each item should ship in one focused session
   `json.loads` call site and re-raise with the file's path folded into the message. No-op
   on every dataset in the existing validation set; `pytest -m network` passes. See the
   "Next up" entry for full details.
+- 2026-12-12: Fixed `check_gripper_chatter` flagging a frozen, unused bimanual side's
+  gripper dim (found on `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod`: `left_gripper_open`
+  never leaves `{1004, 1005}` across the whole dataset, pure sensor-quantization noise on
+  a gripper this single-arm task never actuates, yet 13/20 episodes carried a
+  `gripper_chatter` flag on it). `ctx.gripper_chatter_dims` now also drops any dim
+  `_unused_side_dims` already identifies as an unused bimanual side's, reusing the same
+  exclusion `step_p99` has used since 2026-11-25. Mean score on the real dataset went from
+  89.7 to 98.5 with the genuine `smoothness` flags untouched; no-op on every dataset in the
+  existing validation set and on the other `_unused_side_dims` datasets re-checked;
+  `pytest -m network` passes. See the "Next up" entry for full details.
