@@ -2289,3 +2289,49 @@ def test_gripper_chatter_ignores_vr_trigger_noise_but_still_catches_real_chatter
     assert "gripper_chatter" not in _checks(results[3]), results[3].flags
     assert "gripper_chatter" in _checks(results[7])
     assert all("gripper_chatter" not in _checks(r) for i, r in results.items() if i not in (3, 7))
+
+
+def test_gripper_chatter_ignores_a_frozen_unused_side_gripper_but_still_catches_real_chatter(
+    make_dataset,
+):
+    # Found on RoboCOIN/AI2_Alphabot_2_pick_stirring_rod (a single-arm task on a dual-arm
+    # robot): 13/20 episodes carried a `gripper_chatter` flag on `left_gripper_open`, a raw
+    # actuator reading that never left {1004, 1005} across any of the 20 episodes loaded --
+    # pure sensor-quantization noise on a gripper this task never actuates -- while
+    # `right_gripper_open` (the arm actually doing the pick) ranged over 61-1004 with 400+
+    # distinct values. See check_gripper_chatter's docstring for why the per-episode
+    # "barely moved" exclusion can't catch this (it compares against this same dim's own
+    # dataset-wide scale, which degenerates to the same tiny order as the noise itself) and
+    # why `_unused_side_dims` (already built for the matching frozen arm/eef dims) is the
+    # right exclusion to extend here.
+    specs = clean_specs()
+    specs[7] = EpisodeSpec(gripper_chatter_at=(100, 115), seed=7)  # real chatter, right side
+    ds = load_dataset(make_dataset(specs))
+    ds.action_names = [f"right_{n}" for n in ds.action_names]
+    rng = np.random.default_rng(1)
+    for ep in ds.episodes:
+        n = ep.length
+        left_joints = 0.0003 * rng.normal(0, 1, (n, 4))
+        left_gripper = np.full(n, 1000.0)
+        # sensor-quantization jitter: the real dataset's left_gripper_open never left
+        # {1004, 1005} on any episode -- a single-count flip is this dim's entire range,
+        # yet it crosses the hysteresis band on every flip since the band is a fraction of
+        # that same tiny range. Isolated single-frame blips (not one sustained run) so
+        # each one is its own rise+fall pair of hysteresis edges, the way real sensor
+        # quantization noise looks.
+        for s in range(60, 78, 3):
+            left_gripper[s] = 1000.6
+        extra = np.concatenate([left_joints, left_gripper[:, None]], axis=1)
+        ep.action = np.concatenate([ep.action, extra], axis=1)
+        ep.state = np.concatenate([ep.state, extra], axis=1)
+    ds.action_names += [
+        "left_joint_0",
+        "left_joint_1",
+        "left_joint_2",
+        "left_joint_3",
+        "left_gripper",
+    ]
+
+    results = {r.episode_index: r for r in evaluate(ds)}
+    assert "gripper_chatter" in _checks(results[7])
+    assert all("gripper_chatter" not in _checks(r) for i, r in results.items() if i != 7)
