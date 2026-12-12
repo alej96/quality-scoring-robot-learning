@@ -324,6 +324,13 @@ class DatasetContext:
         step_p99[unused_side_dims] = np.nan
         scale_for_outliers = scale.copy()
         scale_for_outliers[unused_side_dims] = np.nan
+        # an unused side's own gripper dim (e.g. "left_gripper_open" on a single-arm task
+        # on a dual-arm robot) is excluded from gripper_chatter_dims too -- see
+        # check_gripper_chatter's docstring for why this specific dim needs it on top of
+        # the step_p99 exclusion above.
+        if unused_side_dims:
+            unused_side_set = frozenset(unused_side_dims)
+            gripper_chatter_dims = [i for i in gripper_chatter_dims if i not in unused_side_set]
         step_p99 = _exclude_noise_dominated_dims(step_p99, cfg.smoothness_dim_outlier_z)
         step_p99 = _exclude_scale_outlier_dims(
             step_p99, scale_for_outliers, cfg.smoothness_dim_outlier_z
@@ -1984,7 +1991,30 @@ def check_gripper_chatter(
     ``meta/info.json``); datasets without feature names skip this check. A VR-controller
     trigger/squeeze command axis is excluded when the dataset also logs the actual
     actuator position (see ``_gripper_chatter_dims``), since the command axis's own
-    transmission noise doesn't reflect what the gripper actually did."""
+    transmission noise doesn't reflect what the gripper actually did.
+
+    A gripper dim belonging to an unused bimanual side (``_unused_side_dims``, e.g.
+    ``left_gripper_open`` on a single-arm task on a dual-arm robot) is excluded from
+    ``ctx.gripper_chatter_dims`` entirely (see ``DatasetContext.build``), not just given
+    the usual per-episode "barely moved" pass below. Found on a real Hub dataset beyond
+    the existing validation set (``RoboCOIN/AI2_Alphabot_2_pick_stirring_rod``, found via
+    ``list_datasets(filter="LeRobot", sort="downloads")``): 13/20 episodes carried a
+    `gripper_chatter` flag on `left_gripper_open`, a raw actuator-position reading that
+    never leaves {1004, 1005} across all 20 episodes loaded (confirmed directly), while
+    `right_gripper_open` -- the arm actually doing the pick -- ranges over 61-1004 with
+    400+ distinct values. The per-episode "barely moved" exclusion just below compares
+    each episode's own value span against ``ctx.action_scale[dim]``, a robust spread of
+    *this same dim's own* dataset-wide values -- which degenerates for a dim that never
+    does anything but jitter by its own sensor-quantization noise floor: the dataset-wide
+    scale ends up on the same tiny order as that noise (confirmed: scale=0.102, computed
+    as a raw-value std dominated entirely by the rare 1004/1005 flips), so any one
+    episode's minimum-possible nonzero span (1.0, i.e. it contains at least one 1004 and
+    one 1005 frame) always clears ``gripper_active_frac * scale`` -- there is no value of
+    that fraction that fixes this, since the comparison is self-referential for a dim
+    whose entire range *is* its own noise. `_unused_side_dims` already correctly flags
+    this exact dim as unused (its dataset-wide scale sits 6800x below
+    `right_gripper_open`'s, confirmed directly, same signature as the arm/eef dims it was
+    built for), it just wasn't consulted here."""
     if (
         not ctx.gripper_chatter_dims
         or ep.action is None
