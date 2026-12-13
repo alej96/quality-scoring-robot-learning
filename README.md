@@ -201,6 +201,17 @@ under a second, mislabeled name. `demoqc` runs the same byte-for-byte dedup on a
 feature's own dims, not just on sub-features reconstructed from a structured one, and warns
 the same way.
 
+A dim that never varies at all (every value in the whole loaded dataset is the same, almost
+always 0) can trivially "match" another always-constant dim with no real signal behind the
+coincidence: a real dataset's `action.base_vel` (`vx`/`vy`/`omega`) and a separate
+`action.lift_cmd`, on a bimanual arm with no wheeled base or lift mechanism, are four
+physically unrelated, never-populated placeholder dims that all happen to sit at the same
+constant value. Reporting that as "dim X duplicates dim Y" would wrongly imply the same
+mislabeled/duplicated-signal defect as the two real cases above; `demoqc` still drops these
+inert dims (an always-constant dim adds nothing to keep around), but names them separately as
+unused placeholders (`N dim(s) never vary and were dropped as unused placeholders`) rather
+than duplicates, so the warning matches what's actually wrong (or not wrong) with the data.
+
 ## A placeholder `action`/`observation.state` feature
 
 Some real datasets (e.g. an egocentric hand-tracking recording) declare a real
