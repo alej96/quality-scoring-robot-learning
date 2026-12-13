@@ -183,7 +183,7 @@ def _concat_structured_columns(
 
 def _dedupe_duplicate_columns(
     matrix: np.ndarray, names: list[str]
-) -> tuple[np.ndarray, list[str], list[tuple[str, str]]]:
+) -> tuple[np.ndarray, list[str], list[tuple[str, str]], list[tuple[str, str]]]:
     """Drop any column of ``matrix`` that's an exact, byte-for-byte duplicate of an earlier
     one, keeping the first occurrence (``meta/info.json``'s own feature order).
 
@@ -206,19 +206,62 @@ def _dedupe_duplicate_columns(
     unconditionally counts each duplicated signal twice: a genuine jump on one of those dims
     gets reported as two separate ``smoothness`` flags (double the penalty for one real
     event), and ``check_idle``/``check_length``'s RMS speed over all action dims over-weights
-    the duplicated signal relative to every non-duplicated dim. Returns the deduplicated
-    matrix, its matching per-dim names, and the ``(dropped, kept)`` name pairs removed, for a
-    warning naming the collapse.
+    the duplicated signal relative to every non-duplicated dim.
+
+    A dim that never varies at all (every value in the whole loaded dataset is identical --
+    almost always 0) trivially "matches" any other dim that never varies, with no real signal
+    behind the coincidence: a real Hub dataset (``Hannibal52Barca/icl-dataset-joint-space``, a
+    bimanual arm with no wheeled base or lift mechanism) declares ``action.base_vel``'s
+    ``vx``/``vy``/``omega`` and a separate ``action.lift_cmd`` -- four physically unrelated,
+    always-unpopulated placeholder dims that all happen to sit at the same constant 0.0
+    throughout. Reporting that as "dim X duplicates dim Y" implies the same
+    mislabeled/duplicated-signal defect as the two real cases above, which is the wrong story
+    here: there's no duplicated measurement to blame, just several independently unused dims
+    that coincide at a shared placeholder value. These are still dropped the same way (an
+    inert, always-constant dim adds nothing to keep around), but reported separately as
+    unused placeholders instead of duplicates. Returns the deduplicated matrix, its matching
+    per-dim names, the ``(dropped, kept)`` name pairs removed because both genuinely carry the
+    same varying signal, and the ones removed because the dropped dim (and its match) never
+    varies at all.
     """
     keep: list[int] = []
-    dropped: list[tuple[str, str]] = []
+    duplicates: list[tuple[str, str]] = []
+    placeholders: list[tuple[str, str]] = []
     for j in range(matrix.shape[1]):
         dup_of = next((i for i in keep if np.array_equal(matrix[:, i], matrix[:, j])), None)
         if dup_of is None:
             keep.append(j)
+        elif np.ptp(matrix[:, j]) == 0:
+            placeholders.append((names[j], names[dup_of]))
         else:
-            dropped.append((names[j], names[dup_of]))
-    return matrix[:, keep], [names[i] for i in keep], dropped
+            duplicates.append((names[j], names[dup_of]))
+    return matrix[:, keep], [names[i] for i in keep], duplicates, placeholders
+
+
+def _dedupe_warnings(
+    col: str, kind: str, duplicates: list[tuple[str, str]], placeholders: list[tuple[str, str]]
+) -> list[str]:
+    """Build the warning(s) for dims ``_dedupe_duplicate_columns`` dropped from ``col``,
+    naming genuine duplicates and unused placeholders separately so the message matches what
+    actually happened in the data (see ``_dedupe_duplicate_columns``'s docstring).
+    """
+    warnings = []
+    if duplicates:
+        examples = ", ".join(f"{d} same as {k}" for d, k in duplicates[:5])
+        more = f", +{len(duplicates) - 5} more" if len(duplicates) > 5 else ""
+        warnings.append(
+            f"{col}: {len(duplicates)} {kind} duplicate another dim's values and were "
+            f"dropped ({examples}{more})"
+        )
+    if placeholders:
+        bare = [d for d, _ in placeholders]
+        examples = ", ".join(bare[:5])
+        more = f", +{len(placeholders) - 5} more" if len(placeholders) > 5 else ""
+        warnings.append(
+            f"{col}: {len(placeholders)} {kind} never vary and were dropped as unused "
+            f"placeholders ({examples}{more})"
+        )
+    return warnings
 
 
 @dataclass
@@ -334,14 +377,12 @@ def load_dataset(
         )
         if used:
             names = _structured_subfeature_names(features, used)
-            matrix, names, dropped = _dedupe_duplicate_columns(np.stack(values), names)
-            if dropped:
-                examples = ", ".join(f"{d} same as {k}" for d, k in dropped[:5])
-                more = f", +{len(dropped) - 5} more" if len(dropped) > 5 else ""
-                warnings.append(
-                    f"{col}: {len(dropped)} structured sub-feature dim(s) duplicate another "
-                    f"dim's values and were dropped ({examples}{more})"
-                )
+            matrix, names, duplicates, placeholders = _dedupe_duplicate_columns(
+                np.stack(values), names
+            )
+            warnings.extend(
+                _dedupe_warnings(col, "structured sub-feature dim(s)", duplicates, placeholders)
+            )
             frames[col] = list(matrix)
             structured_subkeys[col] = used  # only the sub-features actually concatenated
             structured_names[col] = names
@@ -357,15 +398,11 @@ def load_dataset(
         arr = _stack(frames, col)
         if arr is None or arr.shape[1] != len(names):
             continue  # names length disagrees with the actual data; don't guess
-        matrix, deduped_names, dropped = _dedupe_duplicate_columns(arr, names)
-        if not dropped:
+        matrix, deduped_names, duplicates, placeholders = _dedupe_duplicate_columns(arr, names)
+        dim_warnings = _dedupe_warnings(col, "dim(s)", duplicates, placeholders)
+        if not dim_warnings:
             continue
-        examples = ", ".join(f"{d} same as {k}" for d, k in dropped[:5])
-        more = f", +{len(dropped) - 5} more" if len(dropped) > 5 else ""
-        warnings.append(
-            f"{col}: {len(dropped)} dim(s) duplicate another dim's values and were dropped "
-            f"({examples}{more})"
-        )
+        warnings.extend(dim_warnings)
         frames[col] = list(matrix)
         literal_names[col] = deduped_names
 

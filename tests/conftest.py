@@ -144,6 +144,7 @@ def write_dataset(
     structured_action_state: bool = False,
     duplicate_structured_dim: bool = False,
     duplicate_literal_dim: bool = False,
+    placeholder_duplicate_dim: bool = False,
     mixed_dtype_files: bool = False,
     second_camera: bool = False,
     stale_v2x_episode_index: dict[int, int] | None = None,
@@ -182,6 +183,14 @@ def write_dataset(
     "velocity" dim that carry the exact same values throughout -- the same defect as
     ``duplicate_structured_dim`` above, just within a single literal feature instead of split
     across structured sub-features.
+    ``placeholder_duplicate_dim`` (ignored if ``structured_action_state`` or
+    ``omit_action_state`` is set) appends two more ``action``/``observation.state`` dims,
+    named ``unused_a`` and ``unused_b``, both held at a constant 0.0 for every frame, matching
+    a real dataset (``Hannibal52Barca/icl-dataset-joint-space``) whose ``action.base_vel``
+    (``vx``/``vy``/``omega``) and separate ``action.lift_cmd`` are four physically unrelated,
+    never-populated placeholder dims (no wheeled base or lift mechanism) that all happen to
+    sit at the same constant value -- a coincidence, not a duplicated signal under a second
+    name like ``duplicate_literal_dim`` above.
     ``mixed_dtype_files`` (v3.0 only, needs ``data_files`` > 1) writes the first data file's
     ``action``/``observation.state`` columns as ``float64`` while every other data file keeps
     the usual ``float32``, matching a real dataset
@@ -212,6 +221,10 @@ def write_dataset(
         if duplicate_literal_dim and not omit_action_state and not structured_action_state:
             action = np.hstack([action, action[:, :1]])
             state = np.hstack([state, state[:, :1]])
+        if placeholder_duplicate_dim and not omit_action_state and not structured_action_state:
+            zeros = np.zeros((len(action), 2))
+            action = np.hstack([action, zeros])
+            state = np.hstack([state, zeros])
         n = len(ts)
         file_episode_index = stale_v2x_episode_index.get(ep, ep) if stale_v2x_episode_index else ep
         frame_cols = {
@@ -296,6 +309,9 @@ def write_dataset(
     if duplicate_literal_dim and not omit_action_state and not structured_action_state:
         action_names = action_names + ["dup_joint_0"]
         state_names = state_names + ["dup_joint_0"]
+    if placeholder_duplicate_dim and not omit_action_state and not structured_action_state:
+        action_names = action_names + ["unused_a", "unused_b"]
+        state_names = state_names + ["unused_a", "unused_b"]
     if grouped_names:
         action_names_out: object = {"motors": action_names}
         state_names_out: object = {"motors": state_names}
@@ -443,6 +459,7 @@ def make_dataset(tmp_path):
         structured_action_state: bool = False,
         duplicate_structured_dim: bool = False,
         duplicate_literal_dim: bool = False,
+        placeholder_duplicate_dim: bool = False,
         mixed_dtype_files: bool = False,
         second_camera: bool = False,
         stale_v2x_episode_index: dict[int, int] | None = None,
@@ -460,6 +477,7 @@ def make_dataset(tmp_path):
             structured_action_state,
             duplicate_structured_dim,
             duplicate_literal_dim,
+            placeholder_duplicate_dim,
             mixed_dtype_files,
             second_camera,
             stale_v2x_episode_index,

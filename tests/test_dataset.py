@@ -238,6 +238,41 @@ def test_duplicate_literal_dim_is_dropped_with_a_warning(make_dataset):
     ]
 
 
+def test_placeholder_duplicate_dims_are_dropped_as_unused_not_duplicates(make_dataset):
+    # Found scoring a real Hub dataset (Hannibal52Barca/icl-dataset-joint-space, a bimanual
+    # arm with no wheeled base or lift mechanism): its literal action feature declares
+    # base_vel.vx/vy/omega and a separate lift_cmd.lift_cmd, all of which are confirmed
+    # (directly, across every loaded frame) to sit at a constant 0.0 -- four physically
+    # unrelated, never-populated placeholder dims, not a signal duplicated under a second
+    # name. The existing duplicate-dim dedup (built for RoboCOIN/Galbot_G1_load_floor_trash_3,
+    # see test_duplicate_literal_dim_is_dropped_with_a_warning above) can't tell the two cases
+    # apart: it reported "vy same as vx", "omega same as vx", implying the same
+    # mislabeled/duplicated-signal defect as the real Galbot case, which is the wrong story for
+    # a coincidence between several independently unused dims. demoqc should still drop these
+    # inert, always-constant dims (an unused placeholder adds nothing to keep around), but
+    # report them separately as unused placeholders rather than duplicates.
+    specs = clean_specs(3)
+    ds = load_dataset(make_dataset(specs, placeholder_duplicate_dim=True))
+
+    # "unused_b" is dropped as a duplicate of "unused_a" (both constant 0.0); "unused_a"
+    # itself is the first occurrence, so it's kept, same as any other dedup survivor.
+    want_names = FEATURE_NAMES + ["unused_a"]
+    assert ds.action_names == want_names
+    assert ds.state_names == want_names
+    for ep, spec in zip(ds.episodes, specs, strict=True):
+        _, orig_action, orig_state = make_episode(spec)
+        want_action = orig_action.astype(np.float32).astype(np.float64)
+        want_state = orig_state.astype(np.float32).astype(np.float64)
+        np.testing.assert_allclose(ep.action[:, : len(FEATURE_NAMES)], want_action)
+        np.testing.assert_allclose(ep.state[:, : len(FEATURE_NAMES)], want_state)
+        assert np.all(ep.action[:, -1] == 0.0)
+        assert ep.action.shape[1] == len(want_names)
+    assert ds.warnings == [
+        "action: 1 dim(s) never vary and were dropped as unused placeholders (unused_b)",
+        "observation.state: 1 dim(s) never vary and were dropped as unused placeholders (unused_b)",
+    ]
+
+
 def test_v3_video_spans(make_dataset):
     ds = load_dataset(make_dataset(clean_specs(2)))
     start, end = ds.episodes[0].video_spans["observation.images.top"]
