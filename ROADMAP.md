@@ -2268,6 +2268,67 @@ Work top-down through **Next up**. Each item should ship in one focused session
       byte-identical mean scores and flag counts to every prior Log entry on all five
       (97.1 / 92.9 / 92.2 / 99.2 / 95.2), confirming this is a no-op whenever a dataset has
       no unused-side gripper dim. Also ran `pytest -m network`: all network tests pass.
+- [x] **Fix the duplicate-dim dedup reporting several unrelated, always-unpopulated
+      placeholder dims as "duplicating" each other.** Found by scanning real Hub datasets
+      beyond the existing validation set (`list_datasets(filter="LeRobot",
+      sort="downloads")`, then `demoqc score --max-episodes 20` on each):
+      `Hannibal52Barca/icl-dataset-joint-space` and `icl-dataset-end-effector-space` (a
+      bimanual arm teleop dataset) printed `demoqc: warning: action: 3 structured
+      sub-feature dim(s) duplicate another dim's values and were dropped (base_vel.vy same
+      as base_vel.vx, base_vel.omega same as base_vel.vx, lift_cmd.lift_cmd same as
+      base_vel.vx)`. Direct inspection of the raw values found the cause: this robot has no
+      wheeled base or lift mechanism, so `action.base_vel`'s `vx`/`vy`/`omega` and the
+      separate `action.lift_cmd` are four physically unrelated, never-populated placeholder
+      dims that are all held at a constant 0.0 across every frame of every episode loaded
+      (confirmed directly) -- not a signal duplicated under a second, mislabeled name like
+      the two real cases `_dedupe_duplicate_columns` was built for (`RoboCOIN/
+      Galbot_G1_load_floor_trash_3`'s `base_pos`/`base_vel` and `unitreerobotics/
+      G1_Dex1_...`'s `lower_body`/`left_leg`+`right_leg`), where a genuinely varying signal
+      is recorded twice. `_dedupe_duplicate_columns` only compared raw values for equality,
+      with no notion that a dim with zero variance at all matches *any* other zero-variance
+      dim trivially and tells you nothing about a duplicated signal -- the same false-cause
+      problem this file's `camera`/placeholder-feature fixes already solved at the
+      whole-camera/whole-feature level, just not yet for one dim among several normal ones.
+      Re-checking `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits` (already in the validation
+      set for the structured-dedup fix) found the same conflation already baked into an
+      existing Log entry: its 20 dropped dims lumped 13 genuine duplicated leg joints
+      together with 7 `pivot`/`base_command` dims the Log entry's own prose called out as
+      "unused, always-zero dims on this dataset" -- the tool's warning never reflected that
+      distinction. Fixed by having `_dedupe_duplicate_columns` classify a dropped dim
+      separately when it (and, necessarily, its match) never varies (`np.ptp(...) == 0`)
+      across the loaded data, returning two lists instead of one; both call sites
+      (structured sub-feature and literal) now emit a `"N dim(s) never vary and were dropped
+      as unused placeholders (...)"` warning for that group, alongside the existing
+      `"duplicate another dim's values"` warning for any genuinely varying duplicates in the
+      same batch -- both still dropped the same way (an always-constant dim adds nothing to
+      keep around), only the explanation changes. New
+      `tests/test_dataset.py::test_placeholder_duplicate_dims_are_dropped_as_unused_not_duplicates`
+      (a new `placeholder_duplicate_dim` flag on `tests/conftest.py`'s `write_dataset` appends
+      two constant-zero dims, `unused_a`/`unused_b`, to both the literal `action` and
+      `observation.state` arrays, reproducing the real dataset's shape) fails without this
+      change (confirmed via `git stash` on just `src/demoqc/dataset.py` -- asserts the
+      "never vary...placeholders" message and gets the old "duplicate another dim's values"
+      one instead). Validated on the real datasets: `demoqc score
+      Hannibal52Barca/icl-dataset-joint-space --max-episodes 20` now prints `demoqc: warning:
+      action: 3 structured sub-feature dim(s) never vary and were dropped as unused
+      placeholders (base_vel.vy, base_vel.omega, lift_cmd.lift_cmd)`, mean score and flag
+      counts unchanged (96.1, `smoothness` x5); `icl-dataset-end-effector-space` likewise
+      unchanged (97.8, `smoothness` x2). Re-ran `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits
+      --max-episodes 20`: the warning now correctly splits into a 13-dim "duplicate" warning
+      (the genuine leg-joint duplicates) and a separate 7-dim "unused placeholders" warning
+      (`pivot.vy, pivot.angle_z, pivot.pivot_3, pivot.pivot_5, base_command.vx, +2 more`),
+      mean score and flag counts unchanged (86.8). Re-ran
+      `RoboCOIN/Galbot_G1_load_floor_trash_3` and `RoboCOIN/Leju_Kuavo_4_sensor_card_swiping_17`
+      (a new real dataset found in the same scan with 8 genuine duplicate per-finger dims per
+      feature) to confirm genuinely varying duplicates still print the original "duplicate"
+      wording unchanged: both byte-identical to their prior/expected scores (93.8;
+      96.2, `smoothness` x7 + `gripper_chatter` x1). Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry on all five
+      (97.1 / 92.9 / 92.2 / 99.2 / 95.2), confirming this is a no-op whenever a dataset has no
+      always-constant dim coinciding with another. Also ran `pytest -m network`: all network
+      tests pass.
 
 ## Needs the owner
 
@@ -3288,3 +3349,15 @@ Work top-down through **Next up**. Each item should ship in one focused session
   89.7 to 98.5 with the genuine `smoothness` flags untouched; no-op on every dataset in the
   existing validation set and on the other `_unused_side_dims` datasets re-checked;
   `pytest -m network` passes. See the "Next up" entry for full details.
+- 2026-12-13: Fixed `_dedupe_duplicate_columns` reporting several unrelated,
+  never-populated placeholder dims (e.g. a bimanual arm's unused `base_vel.vy`/`omega` and
+  `lift_cmd.lift_cmd`, all constant 0.0) as "duplicating" each other, found on
+  `Hannibal52Barca/icl-dataset-joint-space`/`icl-dataset-end-effector-space`; now reported
+  as a separate "N dim(s) never vary and were dropped as unused placeholders" warning
+  instead of the misleading "duplicate another dim's values" framing (still dropped the
+  same way either way). Re-checking `unitreerobotics/G1_Dex1_Arrange_Surgical_Kits` found
+  the same conflation in an already-shipped warning (7 of its 20 previously-lumped
+  "duplicate" dims are actually unused placeholders). No-op on every other dataset in the
+  validation set, including ones with genuine varying duplicate dims (`RoboCOIN/
+  Galbot_G1_load_floor_trash_3`, `RoboCOIN/Leju_Kuavo_4_sensor_card_swiping_17`); `pytest -m
+  network` passes. See the "Next up" entry for full details.
