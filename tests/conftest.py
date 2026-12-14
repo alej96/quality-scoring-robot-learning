@@ -148,6 +148,7 @@ def write_dataset(
     mixed_dtype_files: bool = False,
     second_camera: bool = False,
     stale_v2x_episode_index: dict[int, int] | None = None,
+    truncated_names: bool = False,
 ) -> Path:
     """``data_files`` > 1 spreads the episodes over that many v3.0 data files.
 
@@ -204,6 +205,11 @@ def write_dataset(
     (``jchandru08/so100_press_red_button``) whose recording tool deleted some bad takes and
     renumbered the remaining files/``episodes.jsonl`` entries contiguously, without rewriting
     the stale, pre-deletion ``episode_index`` values baked into each file's own rows.
+    ``truncated_names`` writes ``action``/``observation.state``'s ``names`` as a 2-element
+    list that doesn't cover their declared ``shape`` at all (not real per-dim names, just too
+    short), matching a real dataset (``Voxel51/tavis-head-gr1t2-800ep``) whose
+    ``meta/info.json`` declares ``action`` shape ``[19]`` with ``names: ["env", "actions"]``
+    and ``observation.state`` shape ``[44]`` with ``names: ["height", "width", "channels"]``.
     """
     (root / "meta").mkdir(parents=True)
     (root / "data" / "chunk-000").mkdir(parents=True)
@@ -318,6 +324,9 @@ def write_dataset(
     elif wrapped_names:
         action_names_out = [action_names]
         state_names_out = [state_names]
+    elif truncated_names:
+        action_names_out = action_names[:2]
+        state_names_out = state_names[:2]
     else:
         action_names_out = action_names
         state_names_out = state_names
@@ -463,6 +472,7 @@ def make_dataset(tmp_path):
         mixed_dtype_files: bool = False,
         second_camera: bool = False,
         stale_v2x_episode_index: dict[int, int] | None = None,
+        truncated_names: bool = False,
     ) -> Path:
         return write_dataset(
             tmp_path / f"ds-{version}",
@@ -481,6 +491,7 @@ def make_dataset(tmp_path):
             mixed_dtype_files,
             second_camera,
             stale_v2x_episode_index,
+            truncated_names,
         )
 
     return _make
