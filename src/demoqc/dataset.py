@@ -397,7 +397,23 @@ def load_dataset(
             continue
         arr = _stack(frames, col)
         if arr is None or arr.shape[1] != len(names):
-            continue  # names length disagrees with the actual data; don't guess
+            # names length disagrees with the actual data (e.g. meta/info.json's own
+            # `names` list is shorter than its declared `shape`, as on a real dataset --
+            # Voxel51/tavis-head-gr1t2-800ep declares action shape [19] but names
+            # ["env", "actions"], and observation.state shape [44] but names ["height",
+            # "width", "channels"], neither a real per-dim names list). Leaving the
+            # mismatched `names` in place here (the old behaviour) fed it straight into
+            # `action_names`/`state_names` below with no further length check, so every
+            # name-based lookup in checks.py (`gripper_dims`, `_match_sync_dims`,
+            # `_angular_pair_axes`, `_quaternion_action_groups`, `_unused_side_dims`, ...)
+            # silently zipped a few real-looking-but-wrong names against the *first* few
+            # dims of a wider array instead of leaving every dim unnamed -- the same
+            # misalignment risk `_structured_subfeature_names` already guards against for
+            # a structured sub-feature's own `names`. Clearing it to `None` here instead
+            # makes every one of those name-based lookups degrade the same way they
+            # already do for a dataset with no `names` metadata at all, rather than guess.
+            literal_names[col] = None
+            continue
         matrix, deduped_names, duplicates, placeholders = _dedupe_duplicate_columns(arr, names)
         dim_warnings = _dedupe_warnings(col, "dim(s)", duplicates, placeholders)
         if not dim_warnings:

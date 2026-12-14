@@ -56,6 +56,27 @@ def test_wrapped_feature_names_are_flattened(make_dataset):
     assert ds.state_names == FEATURE_NAMES
 
 
+def test_mismatched_length_feature_names_are_dropped_not_misaligned(make_dataset):
+    # Found scoring a real Hub dataset (Voxel51/tavis-head-gr1t2-800ep): its meta/info.json
+    # declares action shape [19] with names ["env", "actions"] (2 entries, not a real per-dim
+    # names list at all) and observation.state shape [44] with names ["height", "width",
+    # "channels"] (likewise). `_dedupe_duplicate_columns`'s own length check already skips
+    # *dedup* when names and shape disagree ("don't guess"), but left the mismatched names
+    # list in place for the final ds.action_names/state_names assignment -- so every
+    # name-based lookup downstream (gripper_dims, _match_sync_dims, _angular_pair_axes,
+    # _quaternion_action_groups, _unused_side_dims, ...) silently zipped these few
+    # wrong-but-real-looking names against only the *first* couple of a much wider action/
+    # state array, instead of treating the dataset as having no per-dim names at all (the
+    # same safe fallback _structured_subfeature_names already uses for a structured
+    # sub-feature's own length-mismatched names). ds.action_names/state_names must come out
+    # as None, not a truncated/misaligned 2-element list.
+    ds = load_dataset(make_dataset(clean_specs(2), truncated_names=True))
+
+    assert ds.action_names is None
+    assert ds.state_names is None
+    assert ds.episodes[0].action.shape == (ds.episodes[0].length, 6)
+
+
 def test_stale_v2x_episode_index_uses_the_filename_instead(make_dataset):
     # Found scoring a real Hub dataset (jchandru08/so100_press_red_button): its recording
     # tool deleted some bad takes and renumbered the remaining per-episode files and
