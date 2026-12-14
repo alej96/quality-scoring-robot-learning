@@ -2329,6 +2329,55 @@ Work top-down through **Next up**. Each item should ship in one focused session
       (97.1 / 92.9 / 92.2 / 99.2 / 95.2), confirming this is a no-op whenever a dataset has no
       always-constant dim coinciding with another. Also ran `pytest -m network`: all network
       tests pass.
+- [x] **Fix `action_names`/`state_names` silently keeping a length-mismatched `names` list
+      instead of falling back to `None`.** Found by scanning real Hub datasets beyond the
+      existing validation set (`list_datasets(filter="LeRobot", sort="downloads")`, then
+      `demoqc score --max-episodes 20` on each): `Voxel51/tavis-head-gr1t2-800ep` (a GR1
+      humanoid head dataset) declares `action` shape `[19]` in `meta/info.json` with
+      `names: ["env", "actions"]` -- 2 entries, not a real per-dim names list at all -- and
+      `observation.state` shape `[44]` with `names: ["height", "width", "channels"]`, the
+      same shape. `tavis-benchmark/tavis-head-gr1t2` (same dataset family) carries the
+      identical malformed shape. Root cause: `load_dataset`'s literal-feature loop already
+      checks `arr.shape[1] != len(names)` before deduping a feature's dims ("names length
+      disagrees with the actual data; don't guess"), but on a mismatch it only `continue`d,
+      leaving the original, mismatched `literal_names[col]` in place for the final
+      `action_names`/`state_names` assignment at the end of `load_dataset` -- unlike
+      `_structured_subfeature_names` (added 2026-11-14), which already falls back to
+      numbered names for exactly this same shape-mismatch case on a *structured*
+      sub-feature. Every name-based lookup in `checks.py` (`gripper_dims`,
+      `_match_sync_dims`, `_angular_pair_axes`, `_quaternion_action_groups`,
+      `_rotation_vector_groups`, `_unused_side_dims`, `_half_quaternion_action_groups`) then
+      silently zipped these few wrong-but-real-looking names against only the *first* couple
+      of dims of a much wider action/state array instead of leaving every dim unnamed, the
+      same misalignment risk already fixed for grouped/wrapped `names` shapes -- a real risk
+      of under-covering gripper/quaternion/angular-pair detection, or (on a dataset where a
+      truncated name coincidentally matches a keyword like "gripper" at the wrong dim index)
+      misattributing it to the wrong physical dim. Fixed by setting `literal_names[col] =
+      None` on the same mismatch check, so the final assignment degrades exactly the way it
+      already does for a dataset with no `names` metadata at all, rather than guessing. New
+      `tests/test_dataset.py::test_mismatched_length_feature_names_are_dropped_not_misaligned`
+      (a new `truncated_names` flag on `tests/conftest.py`'s `write_dataset` writes a
+      2-element `names` list for a 6-dim action/state feature, reproducing the real
+      dataset's shape) fails without this change (confirmed via `git stash` on just
+      `src/demoqc/dataset.py` -- asserts `ds.action_names is None` and gets
+      `['joint_0', 'joint_1']` instead, the first two real names misapplied to a 6-dim
+      array). Validated on the real dataset: `demoqc score Voxel51/tavis-head-gr1t2-800ep
+      --max-episodes 20` now loads with `ds.action_names`/`ds.state_names` both `None`
+      (previously the mismatched 2/3-element lists); mean score and flag counts are
+      unchanged (90.3, `smoothness` x23), since none of this dataset's truncated names
+      happen to match a keyword any check acts on -- a correctness fix for the underlying
+      risk, not a false-positive fix for this specific dataset. Also checked
+      `tavis-benchmark/tavis-head-gr1t2` (same family): `action_names`/`state_names` both
+      `None` there too. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts before/after this change on all five
+      (97.0 / 94.6 / 89.3 / 99.9 / 95.3 -- these differ from the most recent prior Log
+      entry's 97.1 / 92.9 / 92.2 / 99.2 / 95.2 because the real Hub datasets themselves have
+      drifted since that entry, confirmed identical with this change stashed out too, not a
+      regression from this fix), confirming this is a no-op whenever a dataset's `names`
+      list already matches its declared shape. Also ran `pytest -m network`: all network
+      tests pass.
 
 ## Needs the owner
 
@@ -3361,3 +3410,14 @@ Work top-down through **Next up**. Each item should ship in one focused session
   validation set, including ones with genuine varying duplicate dims (`RoboCOIN/
   Galbot_G1_load_floor_trash_3`, `RoboCOIN/Leju_Kuavo_4_sensor_card_swiping_17`); `pytest -m
   network` passes. See the "Next up" entry for full details.
+- 2026-12-14: Fixed `load_dataset` keeping a length-mismatched `names` list for the literal
+  `action`/`observation.state` feature instead of falling back to `None`, found on
+  `Voxel51/tavis-head-gr1t2-800ep` (action shape `[19]` with 2-entry `names`,
+  observation.state shape `[44]` with 3-entry `names` -- not real per-dim names at all).
+  The existing shape-mismatch check already skipped *deduping* such a feature but let the
+  mismatched names flow into `ds.action_names`/`state_names` anyway, risking every
+  name-based check (gripper, sync, angular-pair, quaternion, unused-side detection)
+  misaligning a few wrong-but-real-looking names against the wrong dims of a wider array.
+  Now falls back to `None` the same way a structured sub-feature's own mismatched names
+  already did. No-op on this dataset's score/flags and on the full validation set; `pytest
+  -m network` passes. See the "Next up" entry for full details.
