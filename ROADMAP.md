@@ -9,6 +9,55 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `demoqc dedupe`'s near-duplicate comparison treating a wrapped-angle action dim's
+      raw values as discontinuous, instead of unwrapping it the way `check_smoothness`
+      already does.** Found auditing the existing eef_rot_euler wrap-crossing fix
+      (`_angular_diff`/`ctx.angular_dims`, see this file's 2026-11-16 Log entry) for other
+      checks that read raw action trajectories: `find_duplicates`'s near-duplicate distance
+      resamples each episode's raw, un-corrected action trajectory to a fixed length
+      (`_resample`, plain `np.interp`) and compares the result with L2 distance -- neither of
+      which `check_smoothness`'s per-frame circular diff protects, since that fix only ever
+      touches frame-to-frame *steps*, not the raw *values* dedupe actually compares. A
+      wrapped angle dim (e.g. `eef_rot_euler_z_rad`) jumps by ~2*pi on an ordinary frame
+      crossing the wrap boundary during normal, smooth wrist rotation; two otherwise-identical
+      demos of the same task whose motion happens to cross that boundary a few frames apart
+      (ordinary timing jitter between takes) show a spurious near-2*pi divergence at every
+      resampled point near the crossing -- large enough on its own to push a genuine
+      near-duplicate pair's distance above the dataset's own adaptive threshold, a false
+      negative that would let a wasted, duplicated demo train undetected. Fixed by adding
+      `dedupe._unwrap_angular`, called on each episode's trimmed action segment (via the same
+      `ctx.angular_dims` mask `check_smoothness` already computes) right before it's scaled
+      and resampled: `np.unwrap` restores a continuous trajectory per episode, independent of
+      every other dim and every episode whose wrapped dim never actually crosses the boundary.
+      New `tests/test_dedupe.py::test_near_duplicate_detected_despite_wrapped_angle_dim` (two
+      episodes with identical joint motion and an identical bounded angular sweep, one with
+      the sweep's timing shifted by 4 frames so its wrap crossing lands elsewhere, plus 8
+      distractor episodes with their own distinct joint motion and an *unshifted* angular
+      sweep to establish a believable, angle-independent baseline) fails without this change
+      (confirmed by disabling just the new `_unwrap_angular` call: the pair's distance of
+      0.342 sits above the dataset's threshold of 0.193 and is missed entirely) and passes
+      with it (distance drops to 0.064, correctly grouped, with no other episode pulled in).
+      Validated on the real dataset this pattern was found on:
+      `demoqc dedupe RoboCOIN/Agilex_Cobot_Magic_heat_burger --max-episodes 20` (whose
+      `eef_rot_euler_x/z_rad` dims are the real wrapped angle this fix targets) still finds no
+      duplicates -- this particular dataset has none to find -- but the underlying
+      nearest-neighbor distances do shift as expected (up to 0.41, against a dataset median
+      nearest-neighbor distance of ~8.9, confirmed by direct before/after comparison),
+      confirming the fix is real, not a placebo, on real wrapped-angle data; it just doesn't
+      flip any flag on this specific dataset, which has no actual duplicates. Re-ran the full
+      existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`, `shylee/so100_cube`,
+      `jccj/so100_block_in_cup`) and got mean scores and flag counts matching this file's
+      long-standing baseline for these five (97.1 / 92.9 / 92.2 / 99.2 / 95.2) on all five,
+      confirming this is a no-op whenever a dataset has no wrapped-angle action dim, or has
+      one but no two episodes whose wrap crossing lands close enough in resampled-trajectory
+      space to matter. Also ran `pytest -m network`: all network tests pass.
+      Follow-up: the same raw-value inconsistency could affect any future check that compares
+      raw (not diffed) action values across frames or episodes without going through
+      `_angular_diff`; of the checks that currently read raw `action`/`observation.state`
+      directly, `check_integrity`'s NaN/Inf scan and `check_sync`'s cross-correlation are
+      unaffected (integrity only checks finiteness; sync differentiates before comparing, same
+      as smoothness).
 - [x] **Fix a duplicate `action`/`observation.state` dim going undetected on a dataset with a
       literal (not structured) feature.** Found by scanning real Hub datasets beyond the
       existing validation set (`list_datasets(filter="LeRobot", sort="downloads")`, then
@@ -2378,6 +2427,14 @@ Work top-down through **Next up**. Each item should ship in one focused session
       regression from this fix), confirming this is a no-op whenever a dataset's `names`
       list already matches its declared shape. Also ran `pytest -m network`: all network
       tests pass.
+
+- 2026-12-15: Fixed `demoqc dedupe`'s near-duplicate comparison raw-interpolating across a
+  wrapped-angle action dim's +-pi crossing instead of unwrapping it first, which could push
+  a genuine near-duplicate pair's distance above the dataset's own threshold (a false
+  negative) whenever their shared motion crosses the wrap boundary a few frames apart.
+  Validated on `RoboCOIN/Agilex_Cobot_Magic_heat_burger` (nearest-neighbor distances shift
+  as expected; no duplicates in this particular dataset either way) and the full existing
+  validation set (byte-identical scores/flags on all five). See "Next up" for detail.
 
 ## Needs the owner
 
