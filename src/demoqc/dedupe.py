@@ -52,6 +52,32 @@ def _trimmed_action(ep: Episode, result: EpisodeResult) -> np.ndarray | None:
     return seg
 
 
+def _unwrap_angular(seg: np.ndarray, angular: np.ndarray | None) -> np.ndarray:
+    """Phase-unwrap a wrapped-angle action dim's raw values before they're scaled and
+    resampled for near-duplicate comparison.
+
+    A wrapped angle (e.g. ``eef_rot_euler_z_rad``, see ``checks._angular_action_dims``)
+    jumps by ~2*pi on an ordinary frame that crosses the wrap boundary during otherwise
+    continuous rotation. ``check_smoothness`` already corrects for this with a circular
+    (shortest-path) frame-to-frame diff, but near-duplicate detection never diffs the
+    trajectory -- it resamples raw *values* with linear interpolation (``_resample``) and
+    then compares them directly with L2 distance -- so a wrap crossing still reads as a
+    huge, real divergence there: two otherwise near-identical demos whose motion happens to
+    cross the wrap boundary a few frames apart (ordinary timing jitter between takes of the
+    same task) can differ by up to 2*pi at every resampled point near that crossing, which
+    is large enough on its own to push a genuine near-duplicate pair's distance above the
+    dataset's own threshold -- a false negative, not merely a noisier distance. Unwrapping
+    first removes exactly that artifact (each episode independently, since only the
+    trajectory's own shape matters for comparison) and is a no-op for every other dim and
+    for an episode whose wrapped dim never actually crosses the boundary.
+    """
+    if angular is None or not angular.any():
+        return seg
+    seg = seg.copy()
+    seg[:, angular] = np.unwrap(seg[:, angular], axis=0)
+    return seg
+
+
 def _resample(traj: np.ndarray, n: int) -> np.ndarray:
     """Linearly resample a (T, D) trajectory to n points along its normalized time axis."""
     x_old = np.linspace(0.0, 1.0, len(traj))
@@ -192,6 +218,7 @@ def find_duplicates(
         seg = _trimmed_action(ep, result_by_idx[ep.index])
         if seg is None:
             continue
+        seg = _unwrap_angular(seg, ctx.angular_dims)
         scaled = (seg / ctx.action_scale)[:, np.isfinite(ctx.action_scale)]
         if scaled.shape[1] == 0:
             continue

@@ -1,17 +1,19 @@
 import tracemalloc
+from pathlib import Path
 
 import numpy as np
 
 from demoqc.checks import Config, DatasetContext, evaluate
-from demoqc.dataset import load_dataset
+from demoqc.dataset import Dataset, Episode, load_dataset
 from demoqc.dedupe import (
     _nearest_neighbor_distances,
     _pairs_within,
     _pairwise_mean_sq_l2,
+    _unwrap_angular,
     find_duplicates,
     flag_duplicates,
 )
-from tests.conftest import EpisodeSpec, clean_specs
+from tests.conftest import FPS, EpisodeSpec, clean_specs
 
 
 def _find(make_dataset, specs):
@@ -73,6 +75,91 @@ def test_independent_episodes_are_not_near_duplicates(make_dataset):
     # distinct seeds (and so distinct trajectories) must never be grouped
     _, groups = _find(make_dataset, clean_specs(20))
     assert groups == []
+
+
+def _angular_near_duplicate_dataset() -> Dataset:
+    """A synthetic dataset with one action dim that's a radian angle wrapped to [-pi, pi]
+    (like ``eef_rot_euler_z_rad``, see ``test_checks._angular_dataset``), plus a normal
+    joint dim. Episodes 8 and 9 repeat the exact same demonstration -- identical joint
+    motion, identical smooth reach-and-return angular sweep -- except episode 9's motion is
+    shifted a few frames later in time than episode 8's, the kind of ordinary timing jitter
+    between two takes of the same task: since the sweep crosses the +-pi wrap boundary once,
+    that crossing now falls at a different frame too. Eight more episodes, each with their
+    own distinct joint amplitude/frequency/phase (a genuinely different task motion) but the
+    *same*, unshifted angular sweep, establish the dataset's own "how similar are unrelated
+    episodes normally" baseline the near-duplicate threshold is relative to, without the
+    angular dim itself contributing to their mutual distances at all.
+    """
+    n = 150  # 5s at FPS
+
+    def ease(t: np.ndarray) -> np.ndarray:
+        return (1 - np.cos(np.pi * t / (n - 1))) / 2  # 0 -> 1, monotonic, eased at both ends
+
+    def angle_track(shift: int) -> np.ndarray:
+        t = np.clip(np.arange(n) + shift, 0, n - 1)
+        unwrapped = -2.0 + 6.3 * ease(t)  # a single smooth sweep that crosses +pi once
+        return np.mod(unwrapped + np.pi, 2 * np.pi) - np.pi
+
+    def episode(
+        idx: int, angle_shift: int, joint_amp: float, joint_cycles: float, joint_phase: float
+    ) -> Episode:
+        t = np.arange(n)
+        angle = angle_track(angle_shift)
+        joint = joint_amp * ease(t) * np.sin(2 * np.pi * joint_cycles * t / n + joint_phase)
+        action = np.stack([angle, joint], axis=1)
+        return Episode(
+            index=idx, timestamps=t / FPS, frame_index=t, action=action, state=action.copy()
+        )
+
+    distractors = [
+        episode(
+            i,
+            angle_shift=0,
+            joint_amp=10.0 + 5.0 * i,
+            joint_cycles=1.0 + 0.3 * i,
+            joint_phase=0.5 * i,
+        )
+        for i in range(8)
+    ]
+    pair_a = episode(8, angle_shift=0, joint_amp=30.0, joint_cycles=1.0, joint_phase=0.0)
+    pair_b = episode(9, angle_shift=4, joint_amp=30.0, joint_cycles=1.0, joint_phase=0.0)
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*distractors, pair_a, pair_b],
+    )
+
+
+def test_near_duplicate_detected_despite_wrapped_angle_dim():
+    # Found while auditing check_smoothness's wrap-crossing fix
+    # (RoboCOIN/Agilex_Cobot_Magic_heat_burger, see ROADMAP.md's Log) for other checks that
+    # read raw action values: find_duplicates resamples each episode's raw, unwrapped
+    # trajectory with linear interpolation and compares the result with L2 distance, so a
+    # wrapped-angle dim's ~2*pi crossing (ordinary, smooth wrist motion, not a real
+    # difference) reads as a huge divergence whenever two demos of the same task happen to
+    # cross the boundary a few frames apart -- large enough on its own to push a genuine
+    # near-duplicate pair's distance above the dataset's own threshold.
+    ds = _angular_near_duplicate_dataset()
+    cfg = Config()
+    results = evaluate(ds, cfg)
+    ctx = DatasetContext.build(ds, cfg)
+    assert ctx.angular_dims is not None and ctx.angular_dims[0]
+
+    groups = find_duplicates(ds, results, ctx, cfg)
+
+    near = [g for g in groups if g.kind == "near"]
+    assert any(set(g.episodes) == {8, 9} for g in near), groups
+    # the fix must not start flagging the dataset's genuinely unrelated episodes as a result
+    assert all(set(g.episodes) == {8, 9} for g in groups), groups
+
+
+def test_unwrap_angular_is_a_no_op_without_a_wrap_crossing():
+    seg = np.array([[0.1, 5.0], [0.2, 5.1], [0.3, 4.9]])
+    angular = np.array([True, False])
+    np.testing.assert_allclose(_unwrap_angular(seg, angular), seg)
+    np.testing.assert_allclose(_unwrap_angular(seg, None), seg)
 
 
 def test_flag_duplicates_penalizes_all_but_the_kept_episode(make_dataset):
