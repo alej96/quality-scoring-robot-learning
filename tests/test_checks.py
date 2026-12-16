@@ -1401,6 +1401,80 @@ def test_smoothness_jerkier_than_peers_needs_enough_peers():
     assert any("jerkier than peers" in f.message for f in jerky.flags)
 
 
+def _gripper_regrip_ldlj_dataset() -> Dataset:
+    """A synthetic dataset with one continuously-moving joint dim plus a gripper dim:
+    every peer episode grasps once (a single clean open/close snap, varying only in
+    when it happens), one episode's arm motion is exactly as smooth as its peers' but
+    its gripper opens and closes twice (a second, deliberate re-grip), and one episode
+    has a genuine single-frame glitch pair on the *joint* dim itself (not the gripper).
+    """
+    n = 240  # 8s at FPS
+
+    def episode(idx: int, arm_action: np.ndarray, snap_frames: list[int]) -> Episode:
+        g = np.zeros(n)
+        state = 0.0
+        for f in snap_frames:
+            state = 1.0 - state
+            g[f:] = state
+        action = np.concatenate([arm_action, g[:, None]], axis=1)
+        frame_index = np.arange(n)
+        return Episode(
+            index=idx,
+            timestamps=frame_index / FPS,
+            frame_index=frame_index,
+            action=action,
+            state=action.copy(),
+        )
+
+    peers = [episode(i, _reach_episode(i, 0.3, 5.0, 0.1 * i).action, [60 + i]) for i in range(16)]
+    # same arm motion quality as any peer, but the gripper grasps twice instead of once
+    regrip_arm = _reach_episode(16, 0.3, 5.0, 0.1 * 16).action
+    regrip = episode(16, regrip_arm, [40, 90, 140, 190])
+    # a genuine defect on the joint dim itself, independent of the gripper
+    jerky_arm = _reach_episode(17, 0.3, 5.0, 0.1 * 17).action.copy()
+    jerky_arm[100] += 20.0
+    jerky_arm[101] -= 20.0
+    jerky_arm[160] += 20.0
+    jerky_arm[161] -= 20.0
+    jerky = episode(17, jerky_arm, [60 + 17])
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*peers, regrip, jerky],
+        action_names=["joint_0", "gripper"],
+    )
+
+
+def test_smoothness_jerkier_than_peers_excludes_gripper_regrips():
+    # Found on the existing validation set itself (shylee/so100_cube, real Hub data):
+    # 8/200 episodes carried a "much jerkier than peers" flag (smoothness z=-3.0 to
+    # -4.4) even though the real dataset's arm joints (`main_shoulder_pan`..
+    # `main_wrist_roll`) are no jerkier than any other episode's -- confirmed directly:
+    # recomputing each flagged episode's LDLJ with `main_gripper` excluded drops every
+    # one below the z=-3.0 threshold (z=-0.58 to -2.62). The LDLJ trajectory
+    # (`check_smoothness`) reads every finite-scale action dim, including the gripper,
+    # unlike the jump/spike detector just above it, which already excludes gripper dims
+    # by name (`_exclude_gripper_dims`) for exactly this reason: a gripper's deliberate,
+    # near-instantaneous full-range snap dwarfs the jerk integral of any genuinely
+    # continuous joint motion, so an episode that simply grasps twice instead of once
+    # reads as "drastically jerkier" with no change to how smoothly the arm itself moved.
+    results = {r.episode_index: r for r in evaluate(_gripper_regrip_ldlj_dataset())}
+
+    for i in range(16):
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    regrip = results[16]
+    assert "smoothness" not in _checks(regrip), regrip.flags
+
+    # a genuine defect on the joint dim itself must still be caught
+    jerky = results[17]
+    assert jerky.metrics["ldlj_z"] < Config().jerk_z
+    assert any("jerkier than peers" in f.message for f in jerky.flags)
+
+
 def _gripper_snap_dataset() -> Dataset:
     """A synthetic dataset with five normal, continuously-moving joint dims plus a
     gripper dim that sits at a steady setpoint with small encoder jitter for almost

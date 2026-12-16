@@ -1770,8 +1770,22 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
 
     start, end = out.trim or (0, ep.length)
     seg = corrected_action[start:end] / ctx.action_scale
-    seg = seg[:, np.isfinite(ctx.action_scale)]
-    if len(seg) >= 10:
+    # A gripper dim's deliberate, near-instantaneous full-range snap during a grasp/release
+    # dwarfs the jerk contribution of every genuinely continuous joint dim -- the same
+    # near-binary-actuator pattern already excluded from jump/spike detection by
+    # ``_exclude_gripper_dims``, just not yet extended to this check's LDLJ trajectory.
+    # Found on the existing validation set itself (``shylee/so100_cube``): 8 episodes
+    # carry a "much jerkier than peers" flag (smoothness z=-3.0 to -4.4) purely because
+    # their single ``main_gripper`` dim closes/opens once more than most peers do, with
+    # the arm joints (``main_shoulder_pan``..``main_wrist_roll``) just as smooth as every
+    # other episode's; excluding the gripper dim drops every one of those 8 below the
+    # z=-3.0 threshold (z=-0.58 to -2.62), confirmed by direct before/after comparison.
+    ldlj_dims = np.isfinite(ctx.action_scale)
+    if ctx.gripper_dims:
+        ldlj_dims = ldlj_dims.copy()
+        ldlj_dims[ctx.gripper_dims] = False
+    seg = seg[:, ldlj_dims]
+    if seg.shape[1] > 0 and len(seg) >= 10:
         out.metrics["ldlj"] = _ldlj(seg, ctx.fps)
 
 
