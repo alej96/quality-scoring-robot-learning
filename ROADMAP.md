@@ -9,6 +9,46 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness`'s "jerkier than peers" (LDLJ) comparison counting a gripper
+      dim's deliberate open/close snap as jerk.** Found on the existing validation set
+      itself, not just a dataset beyond it: `demoqc score shylee/so100_cube` flagged 8/200
+      episodes "much jerkier than peers" (smoothness z=-3.0 to -4.4), all already counted in
+      this file's long-standing benchmark baseline. The jump/spike half of `check_smoothness`
+      already excludes gripper dims by name (`_exclude_gripper_dims`, found and fixed for
+      `allenai/MolmoAct2-BimanualYAM-Dataset` and others -- see the "What it checks" row in
+      README), since a gripper's near-instantaneous full-range snap during a grasp/release
+      would otherwise look like an abrupt jump on every ordinary grasp. The LDLJ trajectory
+      computed right below it (`seg = corrected_action[start:end] / ctx.action_scale`,
+      filtered only to `np.isfinite(ctx.action_scale)`) was never given the same exclusion, so
+      a gripper's snap -- a near-delta third derivative, dwarfing any continuous joint's jerk
+      by orders of magnitude -- dominates the whole episode's jerk integral: an episode whose
+      gripper simply closes-opens-closes once more than its peers do (same arm motion, same
+      smoothness) comes out "drastically jerkier" for a reason that has nothing to do with how
+      smoothly the arm moved. Confirmed directly on `shylee/so100_cube`: recomputing each of
+      the 8 flagged episodes' LDLJ with the `main_gripper` dim excluded drops every one below
+      the z=-3.0 threshold (z=-0.58 to -2.62), while the arm dims (`main_shoulder_pan`..
+      `main_wrist_roll`) are untouched. Fixed by excluding `ctx.gripper_dims` from the LDLJ
+      segment the same way `_exclude_gripper_dims` already excludes them from `step_p99`. New
+      `tests/test_checks.py::test_smoothness_jerkier_than_peers_excludes_gripper_regrips` (one
+      joint dim plus a gripper dim; 16 peer episodes each grasp once, one episode's arm motion
+      is exactly as smooth as its peers' but its gripper grasps twice, one episode has a
+      genuine single-frame glitch pair on the joint dim itself) fails without this change
+      (confirmed: the regrip episode gets "much jerkier than peers (smoothness z=-9346.8)",
+      an exact reproduction of the real false positive's shape) and passes with it (z=-1.69,
+      not flagged; the genuinely jerky joint-dim episode is still caught, z=-632.8). Re-ran
+      the full validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`, `shylee/so100_cube`,
+      `jccj/so100_block_in_cup`) via `scripts/benchmark.py`: the three without a gripper-driven
+      false positive are unchanged (97.1/92.9/92.2); `shylee/so100_cube` moves 99.2 -> 99.8
+      mean (smoothness flags 8 -> 0) and `jccj/so100_block_in_cup` moves 95.2 -> 95.8 mean
+      (smoothness flags 2 -> 0, confirming the same bug there too) -- `docs/benchmarks.md`
+      regenerated to match. Also ran `pytest -m network`: all network tests pass.
+      Follow-up: the same "every finite-scale dim, no gripper exclusion" pattern could affect
+      a future dataset-wide trajectory comparison added to `check_relative` or elsewhere; any
+      new check that reads `ctx.action_scale`'s finite mask directly (rather than
+      `ctx.step_p99`, which already has every exclusion baked in) should consider whether
+      `ctx.gripper_dims` needs excluding too.
+
 - [x] **Fix `demoqc dedupe`'s near-duplicate comparison treating a wrapped-angle action dim's
       raw values as discontinuous, instead of unwrapping it the way `check_smoothness`
       already does.** Found auditing the existing eef_rot_euler wrap-crossing fix
@@ -2435,6 +2475,16 @@ Work top-down through **Next up**. Each item should ship in one focused session
   Validated on `RoboCOIN/Agilex_Cobot_Magic_heat_burger` (nearest-neighbor distances shift
   as expected; no duplicates in this particular dataset either way) and the full existing
   validation set (byte-identical scores/flags on all five). See "Next up" for detail.
+
+- 2026-12-16: Fixed `check_smoothness`'s "jerkier than peers" (LDLJ) metric counting a
+  gripper dim's deliberate open/close snap as jerk, found on the existing validation set
+  itself: `shylee/so100_cube` had 8/200 episodes flagged "much jerkier than peers" purely
+  because their gripper grasped twice instead of once, with the arm dims exactly as smooth
+  as every other episode's. Excluding `ctx.gripper_dims` from the LDLJ segment (mirroring
+  the existing jump/spike exclusion) drops `shylee/so100_cube`'s mean 99.2 -> 99.8 (8
+  flags -> 0) and `jccj/so100_block_in_cup`'s mean 95.2 -> 95.8 (2 flags -> 0);
+  `docs/benchmarks.md` regenerated. The other three validation datasets are unchanged.
+  `pytest -m network` passes. See "Next up" for detail.
 
 ## Needs the owner
 
