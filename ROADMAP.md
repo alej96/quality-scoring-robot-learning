@@ -9,6 +9,64 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a commanded-velocity action dim's legitimate
+      instant start/stop as an "abrupt action jump".** Found by scanning real Hub datasets
+      beyond the existing validation set (`list_datasets(filter="LeRobot",
+      sort="downloads")`, then `demoqc score --max-episodes 20` on each):
+      `BitRobot/HIW-500-LeRobot` (a Unitree G1 humanoid teleoperated via a VR controller,
+      already in the validation set for the 2026-11-12 `trigger`/`squeeze` gripper-name
+      fix) still scored mean 74.2 with 7/20 episodes below 70 after that fix, almost
+      entirely `smoothness` flags. Direct inspection of the flagged dim/frame
+      (`np.diff` per dim, counted directly) found its `pivot_vx`/`pivot_vy`/`pivot_vyaw`
+      action dims -- the wheeled base's commanded planar velocity, driven by the
+      operator's teleop joystick -- dominating: `pivot_vx` alone caused up to 70 "abrupt
+      action jump(s)" in a single ~137s episode, 19/20 episodes carrying at least one.
+      The dim sits at exactly 0 for most of an episode and steps directly to and from a
+      nonzero commanded speed in a single frame whenever the operator taps the drive
+      controls -- legitimate, instantaneous teleop behaviour for a *velocity* (stop
+      instantly, start instantly), unlike the same single-frame change on a
+      position/pose dim, which is exactly what `smoothness`'s percentile-based "this step
+      is an outlier" test is tuned to catch. No existing exclusion covered it: the dim
+      isn't name-matched by any `_GRIPPER_NAME_KEYWORDS` entry, and its own `step_p99`
+      (0.370, confirmed directly) sits well within the dataset's other 19 dims' own
+      spread (0.13-1.87), so neither `_exclude_noise_dominated_dims` nor
+      `_exclude_scale_outlier_dims` touches it either -- it looks like an ordinary,
+      moderately-active dim in aggregate, and only its *per-episode* step pattern (many
+      single-frame 0-to-commanded-speed edges within one demo) produces the false
+      "jump" count. Fixed by adding `_is_velocity_command_dim` (matches the terse
+      `*_v<axis>` convention, e.g. `pivot_vx`/`pivot_vyaw`, and the spelled-out
+      `*vel*`/`*velocity*` convention, e.g. `base_vel_x_m_s`/`base_vel_angular_z_rad_s`,
+      named in the 2026-12-10 literal-duplicate-dim fix on `RoboCOIN/
+      Galbot_G1_load_floor_trash_3`) and a new `ctx.velocity_dims`, excluded from
+      spike/jump detection (`_exclude_velocity_dims`) and the "jerkier than peers" LDLJ
+      trajectory the same way `ctx.gripper_dims` already is. New
+      `tests/test_checks.py::test_velocity_dims_matches_commanded_rate_names` and
+      `test_smoothness_ignores_velocity_command_step` (five normal joint dims plus a
+      `pivot_vx`-named dim that steps once from noisy-zero to a sustained nonzero speed,
+      calibrated so its own `step_p99`/scale land within the same order of magnitude as
+      the other dims' -- otherwise an *unrelated* existing exclusion masks the bug for the
+      wrong reason) fail without this change (confirmed: every clean episode gets 1 false
+      "jump", reproducing the real false positive's shape) and pass with it, while a
+      genuine, unrelated jump on a normal joint dim is still caught. Validated on the real
+      dataset: `demoqc score BitRobot/HIW-500-LeRobot --max-episodes 20` went from mean
+      74.2 (`smoothness` x23, 7/20 below 70) to mean 90.4 (`smoothness` x7, 2/20 below 70)
+      -- the remaining `smoothness` flags are on `pivot_roll`/`pivot_pitch`/`pivot_yaw`
+      (continuously-varying orientation feedback, not a command) and look like genuine
+      jerkiness, confirmed unchanged by this fix. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry on all five
+      (97.1 / 92.9 / 92.2 / 99.8 / 95.8), confirming this is a no-op whenever a dataset has
+      no commanded-velocity-named action dim. Also ran `pytest -m network`: all network
+      tests pass.
+      Follow-up: `pivot_roll`/`pivot_pitch`/`pivot_yaw` on the same dataset still carry
+      real-looking `smoothness` jumps (28 on episode 7 alone) -- these are continuously
+      varying (not command-like, duty cycle 80-95% nonzero, confirmed directly), so they
+      don't fit this fix or any existing gimbal-lock/rotation-vector exclusion; whether
+      they're genuine operator jerkiness or another as-yet-unidentified representation
+      artifact on this dataset's wheeled-pivot base needs more real-dataset evidence
+      before acting on it.
+
 - [x] **Fix `check_smoothness`'s "jerkier than peers" (LDLJ) comparison counting a gripper
       dim's deliberate open/close snap as jerk.** Found on the existing validation set
       itself, not just a dataset beyond it: `demoqc score shylee/so100_cube` flagged 8/200
@@ -3528,3 +3586,11 @@ Work top-down through **Next up**. Each item should ship in one focused session
   Now falls back to `None` the same way a structured sub-feature's own mismatched names
   already did. No-op on this dataset's score/flags and on the full validation set; `pytest
   -m network` passes. See the "Next up" entry for full details.
+- 2026-12-17: Fixed `check_smoothness` flagging a commanded-velocity action dim's
+  legitimate instant start/stop as an "abrupt action jump", found on
+  `BitRobot/HIW-500-LeRobot` (its `pivot_vx`/`pivot_vy`/`pivot_vyaw` mobile-base velocity
+  command dims, not caught by any existing gripper/name or statistical-outlier
+  exclusion): mean score 74.2 (`smoothness` x23, 7/20 below 70) -> mean 90.4 (`smoothness`
+  x7, 2/20 below 70). New `ctx.velocity_dims`/`_is_velocity_command_dim` exclude a
+  `*_v<axis>`/`*vel*`-named dim from spike/jump detection and the LDLJ trajectory the same
+  way a gripper dim already is. See the "Next up" entry for full details.
