@@ -203,6 +203,8 @@ class DatasetContext:
     # _GRIPPER_NAME_KEYWORDS ("*gripper*", or a VR-teleop controller's "*trigger*"/"*squeeze*")
     gripper_chatter_dims: list[int] = field(default_factory=list)  # subset of gripper_dims
     # actually used by check_gripper_chatter -- see _gripper_chatter_dims
+    velocity_dims: list[int] = field(default_factory=list)  # action dims that are a
+    # commanded rate/velocity rather than a position/pose -- see _is_velocity_command_dim
     sync_dims: tuple[list[int], list[int]] | None = None  # matched (action, state) dim indices
     angular_dims: np.ndarray | None = None  # action dims that wrap as a radian angle in [-pi, pi]
     angular_pairs: list[tuple[int, int]] = field(default_factory=list)  # x/z axis dim pairs of
@@ -258,6 +260,9 @@ class DatasetContext:
             and not _is_pose_axis_group_member(name, action_names)
         ]
         gripper_chatter_dims = _gripper_chatter_dims(gripper_dims, action_names)
+        velocity_dims = [
+            i for i, name in enumerate(action_names) if name and _is_velocity_command_dim(name)
+        ]
         a_width = next((e.action.shape[1] for e in ds.episodes if e.action is not None), None)
         s_width = next((e.state.shape[1] for e in ds.episodes if e.state is not None), None)
         sync_dims = _match_sync_dims(ds.action_names, ds.state_names, a_width, s_width)
@@ -280,6 +285,7 @@ class DatasetContext:
                 idle_speed=0.0,
                 gripper_dims=gripper_dims,
                 gripper_chatter_dims=gripper_chatter_dims,
+                velocity_dims=velocity_dims,
                 sync_dims=sync_dims,
                 sync_corr_baseline=sync_corr_baseline,
                 **video_ctx,
@@ -336,6 +342,7 @@ class DatasetContext:
             step_p99, scale_for_outliers, cfg.smoothness_dim_outlier_z
         )
         step_p99 = _exclude_gripper_dims(step_p99, gripper_dims)
+        step_p99 = _exclude_velocity_dims(step_p99, velocity_dims)
         # half-quaternion pairs (e.g. base_orient_quat_z/w) would otherwise have just been
         # excluded above as a scale/noise outlier (their raw components' own IQR-based
         # scale really is tiny) -- override with the physically meaningful rotation-angle
@@ -369,6 +376,7 @@ class DatasetContext:
             idle_speed=idle_speed,
             gripper_dims=gripper_dims,
             gripper_chatter_dims=gripper_chatter_dims,
+            velocity_dims=velocity_dims,
             sync_dims=sync_dims,
             angular_dims=angular_dims,
             angular_pairs=angular_pairs,
@@ -608,6 +616,37 @@ def _fold_name_separators(name: str) -> str:
     return name.lower().replace("_", "")
 
 
+_VELOCITY_AXIS_SUFFIX = re.compile(r"(?:^|_)v(?:x|y|z|yaw|roll|pitch)(?:_|$)", re.IGNORECASE)
+_VELOCITY_TOKEN = re.compile(r"(?:^|_)vel(?:ocity)?(?:_|$)", re.IGNORECASE)
+
+
+def _is_velocity_command_dim(name: str) -> bool:
+    """Whether an action dim's name marks it as a commanded rate/velocity, rather than a
+    position/pose, of some other dim or axis (e.g. ``pivot_vx``, ``base_vel_x_m_s``).
+
+    Found on ``BitRobot/HIW-500-LeRobot`` (a Unitree G1 humanoid with a wheeled "pivot"
+    base): its ``pivot_vx``/``pivot_vy``/``pivot_vyaw`` action dims are the base's
+    commanded planar velocity, driven by a human operator's teleop joystick -- they sit at
+    exactly 0 for most of an episode and step directly to a nonzero commanded speed and
+    back for brief bursts whenever the operator taps the drive controls, the same
+    "near-binary actuator, duty-cycle-dominated step_p99" shape that ``_exclude_gripper_
+    dims`` already excludes for a gripper. A velocity *command* legitimately changing in a
+    single frame -- stop instantly, start instantly -- is normal teleop behaviour, not a
+    recording glitch or jerky demo, unlike the same kind of instantaneous change on a
+    position/pose dim. Confirmed directly: 19/20 episodes of this dataset carried a
+    spurious "abrupt action jump(s)" smoothness flag (mean score 74.2, 7/20 below 70),
+    almost entirely on ``pivot_vx`` (up to 70 "jumps" in a single ~137s episode), with no
+    change to the dataset's genuine jerkiness elsewhere (e.g. ``pivot_roll``/``pivot_
+    pitch``/``pivot_yaw``, continuously-varying orientation feedback, not a command, still
+    flag normally). The bare ``_v<axis>`` convention (``pivot_vx``) and the spelled-out
+    ``_vel_``/``_velocity_`` token convention (e.g. ``RoboCOIN/Galbot_G1_load_floor_
+    trash_3``'s ``base_vel_x_m_s``/``base_vel_angular_z_rad_s`` dims, named in this
+    project's own literal-duplicate-dim fix in ``dataset.py``) are both covered, since
+    real datasets use either.
+    """
+    return bool(_VELOCITY_AXIS_SUFFIX.search(name) or _VELOCITY_TOKEN.search(name))
+
+
 _GRIPPER_CONTROL_KEYWORDS = ("trigger", "squeeze")
 
 
@@ -741,6 +780,26 @@ def _exclude_gripper_dims(step_p99: np.ndarray, gripper_dims: list[int]) -> np.n
         return step_p99
     out = step_p99.copy()
     out[gripper_dims] = np.nan
+    return out
+
+
+def _exclude_velocity_dims(step_p99: np.ndarray, velocity_dims: list[int]) -> np.ndarray:
+    """Exclude (set to NaN) commanded-velocity action dims from spike/jump detection.
+
+    See :func:`_is_velocity_command_dim`: a commanded rate/velocity dim sits at 0 for
+    most of an episode and steps directly to and from a nonzero commanded speed in a
+    single frame -- normal teleop behaviour (a human operator tapping the drive
+    controls), not jerkiness. Because these transitions are brief and the dim spends most
+    of its time at rest, the dataset-wide 99th-percentile step for it reflects the resting
+    frames, not the steps themselves, so any percentile-based "this step is an outlier"
+    threshold flags nearly every commanded start/stop as an "abrupt action jump" -- the
+    same mechanism ``_exclude_gripper_dims`` already fixes for a gripper, just for a
+    velocity command instead of a near-binary actuator.
+    """
+    if not velocity_dims:
+        return step_p99
+    out = step_p99.copy()
+    out[velocity_dims] = np.nan
     return out
 
 
@@ -1781,9 +1840,12 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
     # other episode's; excluding the gripper dim drops every one of those 8 below the
     # z=-3.0 threshold (z=-0.58 to -2.62), confirmed by direct before/after comparison.
     ldlj_dims = np.isfinite(ctx.action_scale)
-    if ctx.gripper_dims:
+    if ctx.gripper_dims or ctx.velocity_dims:
         ldlj_dims = ldlj_dims.copy()
         ldlj_dims[ctx.gripper_dims] = False
+        # a velocity command's instant start/stop step is just as dwarfing to the jerk
+        # integral as a gripper's snap, for the same reason (see _exclude_velocity_dims).
+        ldlj_dims[ctx.velocity_dims] = False
     seg = seg[:, ldlj_dims]
     if seg.shape[1] > 0 and len(seg) >= 10:
         out.metrics["ldlj"] = _ldlj(seg, ctx.fps)
