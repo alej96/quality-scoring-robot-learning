@@ -1558,6 +1558,102 @@ def test_smoothness_ignores_gripper_snap():
     assert "smoothness" in _checks(jump_result)
 
 
+def _velocity_command_dataset() -> Dataset:
+    """A synthetic dataset with five normal, continuously-moving joint dims plus a
+    commanded-velocity dim (``pivot_vx``) that sits at (noisy) 0 for most of an episode
+    and steps to a sustained nonzero commanded speed in a single frame partway through --
+    mirroring a teleop joystick driving a mobile base, where the dataset-wide ``step_p99``
+    for that dim reflects only its resting-frame jitter, not the step itself (the same
+    rare-single-frame-transition shape ``_gripper_snap_dataset`` already covers for a
+    gripper, just for a commanded velocity instead of a near-binary actuator).
+    """
+    n = 150  # 5s at FPS
+    t = np.arange(n)
+    n_clean = 36
+    rng = np.random.default_rng(0)
+    freqs = np.array([1.0, 1.6, 0.6, 2.2, 0.9])
+    amps = np.array([0.5, 0.3, 0.7, 0.2, 0.6])
+    phases0 = np.array([0.3, 1.1, 2.0, 2.9, 4.0])
+
+    def active_dims(idx: int) -> np.ndarray:
+        base = amps * np.sin(2 * np.pi * freqs[None, :] * t[:, None] / n + phases0 + 0.01 * idx)
+        return base + rng.normal(0, 0.05, base.shape)
+
+    def velocity_dim(idx: int, step_frame: int) -> np.ndarray:
+        v = rng.normal(0, 0.01, n)
+        v[step_frame:] += 0.4
+        return v
+
+    def episode(idx: int, action: np.ndarray) -> Episode:
+        return Episode(
+            index=idx, timestamps=t / FPS, frame_index=t, action=action, state=action.copy()
+        )
+
+    clean = []
+    for i in range(n_clean):
+        act = active_dims(i)
+        vel = velocity_dim(i, step_frame=60 + (i % 20))
+        clean.append(episode(i, np.concatenate([act, vel[:, None]], axis=1)))
+
+    # the episode under test: an ordinary commanded start, same as every clean episode
+    step_act = active_dims(n_clean + 500)
+    step_vel = velocity_dim(n_clean + 500, step_frame=75)
+    step_ep = episode(n_clean, np.concatenate([step_act, step_vel[:, None]], axis=1))
+
+    # a genuine, unrelated jump on one of the five normal dims must still be caught
+    jump_act = active_dims(n_clean + 501)
+    jump_act[90:, 1] += 5.0
+    jump_vel = velocity_dim(n_clean + 501, step_frame=75)
+    jump_ep = episode(n_clean + 1, np.concatenate([jump_act, jump_vel[:, None]], axis=1))
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, step_ep, jump_ep],
+        action_names=["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "pivot_vx"],
+    )
+
+
+def test_velocity_dims_matches_commanded_rate_names():
+    # Found on BitRobot/HIW-500-LeRobot (a Unitree G1 humanoid with a wheeled "pivot"
+    # base): its commanded-velocity action dims are named "pivot_vx"/"pivot_vy"/
+    # "pivot_vyaw" (the terse "_v<axis>" convention) and, on a different real dataset
+    # (RoboCOIN/Galbot_G1_load_floor_trash_3), "base_vel_x_m_s"/"base_vel_angular_z_rad_s"
+    # (the spelled-out "_vel_" convention) -- neither is caught by name or by any existing
+    # exclusion, since these aren't gripper/pose dims.
+    ds = _velocity_command_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "pivot_vx", "base_vel_x_m_s"]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.velocity_dims == [4, 5]
+
+
+def test_smoothness_ignores_velocity_command_step():
+    # Found on BitRobot/HIW-500-LeRobot: 19/20 episodes carried a spurious "abrupt action
+    # jump(s)" smoothness flag (mean score 74.2, 7/20 below 70), almost entirely on
+    # "pivot_vx" -- up to 70 "jumps" in a single ~137s episode. The dim sits at 0 almost
+    # the whole episode and steps directly to a commanded nonzero speed whenever the
+    # operator taps the drive controls; a human instantly starting or stopping a mobile
+    # base is normal teleop behaviour, not a recording glitch, unlike the same
+    # instantaneous change on a position/pose dim. Fixed by excluding a commanded-velocity
+    # dim from spike/jump detection the same way a gripper dim already is.
+    results = {r.episode_index: r for r in evaluate(_velocity_command_dataset())}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    pulse_result = results[36]
+    assert pulse_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(pulse_result), pulse_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
 def test_gripper_dims_matches_vr_controller_trigger_squeeze_names():
     # Found on BitRobot/HIW-500-LeRobot (a Unitree G1 humanoid teleoperated via a VR
     # controller): its gripper-actuation action/state dims are named "left_trigger",
