@@ -9,6 +9,92 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a numbered-joint-sequence robot's gripper
+      actuator as an abrupt action jump, invisible to `_GRIPPER_NAME_KEYWORDS` because
+      its name carries no gripper-related word at all.** Found by scanning real Hub
+      datasets beyond the existing validation set (`list_datasets(search="openarm",
+      filter="LeRobot")`, then `demoqc score --max-episodes 20` on each, after finding
+      no unchecked item under "Next up"): `ethanCSL/openarm_pringles_lerobot_real_10_
+      v01_to_sim_3cam` (a bimanual OpenArm, a real open-source 7-DOF-arm-plus-gripper
+      platform) scored mean 92.8 with `smoothness` x20 -- every single loaded episode
+      (20/20) flagged "abrupt action jump(s)". Per-dim inspection of the flagged
+      frames found the cause: its action dims are named `RJ1.pos`..`RJ8.pos`/
+      `LJ1.pos`..`LJ8.pos` (a per-side sequential joint index, no word like
+      "gripper"/"trigger"/"finger" anywhere), and `RJ8.pos`/`LJ8.pos` -- the 8th and
+      last joint per side -- are the gripper actuators: confirmed directly, each
+      holds at one of only 3-4 distinct values across the whole dataset (4721
+      frames) and snaps between them in a single frame during a grasp/release,
+      exactly the already-handled near-binary-actuator pattern
+      `_exclude_gripper_dims` exists for, just under a naming convention
+      `_GRIPPER_NAME_KEYWORDS` never covers. Confirmed this isn't a one-off: scanning
+      further real OpenArm-family datasets by different uploaders found
+      `puppet-robotics/openarm-tile-flip` using `openarm_joint1`..`openarm_joint8`
+      and `largrobotics/openarm_pick_place` using `left_motor_1.pos`..
+      `left_motor_8.pos`/`right_motor_1.pos`..`right_motor_8.pos` -- three
+      independent naming conventions for the identical underlying robot/defect, none
+      matched by any existing keyword, confirming this needed a general fix rather
+      than one more keyword. Also confirmed via real data that the same shape of fix
+      *without* a data check would be unsafe: `Syanyizhe/openarm_move`'s own
+      `left_joint_1.pos`..`left_joint_7.pos`/`right_joint_1.pos`..
+      `right_joint_7.pos` sequence has no gripper in it at all (its gripper is a
+      separately, literally named `left_trigger.pos`/`right_trigger.pos`, already
+      matched) -- `left_joint_7.pos`/`right_joint_7.pos` are ordinary, continuously-
+      driven wrist joints that must not be excluded from jump detection, and
+      `gtgando/openarm_cube_pickplace_v4`'s `joint_1.pos`..`joint_7.pos` plus a
+      separately, literally named `gripper.pos` has the same shape. Fixed by adding
+      `checks._numbered_joint_last_dim_candidates` (`DatasetContext.build`, called
+      right after `allA` is available): finds every action dim name matching
+      `<prefix><joint|motor|j><number>` (covering all three conventions found above),
+      groups dims sharing the same prefix+token ignoring the number, and for every
+      group whose numbers form a *complete, contiguous* run of at least
+      `Config.numbered_joint_group_min_size` (5) members, proposes the
+      highest-numbered member as a gripper candidate -- name alone only narrows the
+      search, same as every other group-detection fix in this file (quaternion/
+      rotation-vector/half-quaternion groups); `checks._is_near_binary_numbered_
+      joint_dim` then confirms (or rejects) each candidate from the data itself: only
+      a dim taking more than one but at most `Config.numbered_joint_gripper_max_
+      unique` (8) distinct (rounded) values across the whole dataset is trusted as a
+      real gripper and merged into `gripper_dims`, so an ordinary last joint in a
+      numbered sequence (hundreds to thousands of distinct values, confirmed on both
+      `Syanyizhe/openarm_move` and `gtgando/openarm_cube_pickplace_v4` directly) is
+      correctly left alone. New
+      `tests/test_checks.py::test_numbered_joint_last_dim_candidates_matches_real_openarm_naming_conventions`
+      (all three real naming conventions found above),
+      `test_numbered_joint_last_dim_candidates_requires_a_full_contiguous_sequence`,
+      `test_is_near_binary_numbered_joint_dim_rejects_a_continuous_joint`,
+      `test_gripper_dims_matches_numbered_joint_sequence_gripper`,
+      `test_smoothness_ignores_numbered_joint_sequence_gripper_snap` (a new
+      `_numbered_joint_gripper_dataset` fixture: five continuous joint dims plus an
+      `RJ6.pos`-named gripper dim taking only two exact, repeated setpoints -- no
+      per-frame sensor jitter, matching the real dataset's *commanded* action stream
+      rather than `_gripper_snap_dataset`'s own gripper dim, whose deliberate jitter
+      would otherwise defeat the new distinct-value-count test) and
+      `test_gripper_dims_rejects_a_numbered_joint_sequence_with_no_binary_actuator`
+      (the same fixture with its gripper dim's data replaced by a continuously-moving
+      signal) all fail without this change (confirmed: the import of the two new
+      private functions fails outright, and with them stubbed back in locally, the
+      snap episodes assert `1 == 0` on `jumps`, reproducing the real false positive
+      exactly). Validated on the real dataset: `demoqc score ethanCSL/openarm_
+      pringles_lerobot_real_10_v01_to_sim_3cam --max-episodes 20` went from mean 92.8
+      (`smoothness` x20) to 100.0 (0 flags). Confirmed no regression on the two real
+      datasets that must NOT be affected: `demoqc score Syanyizhe/openarm_move
+      --max-episodes 20` keeps its (unrelated, pre-existing) `idle`/`video_sync`
+      flags with `ctx.gripper_dims` still resolving to only `left_trigger.pos`/
+      `right_trigger.pos` (confirmed directly), and `gtgando/openarm_cube_
+      pickplace_v4` is unaffected the same way. Re-ran the full existing validation
+      set (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and got
+      byte-identical mean scores and flag counts to every prior Log entry on all five
+      (97.1 / 92.9 / 92.2 / 99.8 / 95.8), plus `scripts/benchmark.py`'s curated list
+      (`docs/benchmarks.md` regenerated, only the generation date changed),
+      confirming this is a no-op whenever a dataset has no numbered-joint-sequence
+      gripper dim. Also ran `pytest -m network`: all network tests pass.
+      Follow-up: this only extends `ctx.gripper_dims` (spike/jump detection and the
+      LDLJ trajectory), not `ctx.gripper_chatter_dims` -- `check_gripper_chatter`
+      doesn't yet look for a numbered-joint-sequence gripper, so rapid open/close
+      toggling on one wouldn't be caught by that check; no real dataset with that
+      specific defect has been found yet, so this is deferred rather than guessed at.
+
 - [x] **Fix `check_smoothness` flagging a commanded-velocity action dim's legitimate
       instant start/stop as an "abrupt action jump".** Found by scanning real Hub datasets
       beyond the existing validation set (`list_datasets(filter="LeRobot",
@@ -3594,3 +3680,15 @@ Work top-down through **Next up**. Each item should ship in one focused session
   x7, 2/20 below 70). New `ctx.velocity_dims`/`_is_velocity_command_dim` exclude a
   `*_v<axis>`/`*vel*`-named dim from spike/jump detection and the LDLJ trajectory the same
   way a gripper dim already is. See the "Next up" entry for full details.
+- 2026-12-18: Fixed `check_smoothness` flagging an OpenArm-family robot's gripper
+  actuator as an abrupt action jump when its name carries no gripper-related word at all
+  (a bare per-side numbered joint index, e.g. `RJ8.pos`/`LJ8.pos`), found on
+  `ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`: mean score 92.8
+  (`smoothness` x20, every loaded episode) -> 100.0 (0 flags). New
+  `checks._numbered_joint_last_dim_candidates`/`_is_near_binary_numbered_joint_dim`
+  propose the highest-numbered dim of a complete, contiguous numbered-joint sequence
+  (covering three different real naming conventions found across independent OpenArm
+  datasets) and only merge it into `ctx.gripper_dims` once the data itself confirms a
+  near-binary actuator, so an ordinary last joint in a numbered sequence with a genuine
+  gripper named separately (`Syanyizhe/openarm_move`, `gtgando/openarm_cube_
+  pickplace_v4`) is correctly left alone. See the "Next up" entry for full details.
