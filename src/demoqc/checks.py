@@ -117,6 +117,13 @@ class Config:
     # combined norm is within this of pi
     rotvec_cancel_frac: float = 0.25  # cancels if the *flipped* distance between consecutive
     # frames is below this fraction of the raw (unflipped) distance
+    numbered_joint_group_min_size: int = 5  # a name matching <prefix><joint|motor|j><number>
+    # only produces a numbered-joint gripper candidate (see
+    # _numbered_joint_last_dim_candidates) if its contiguous sequence has at least this
+    # many members -- a real multi-joint arm, not a coincidental one-off name
+    numbered_joint_gripper_max_unique: int = 8  # a numbered-joint candidate is only
+    # confirmed as a gripper if it takes at most this many distinct (rounded) values
+    # across the whole dataset -- see _is_near_binary_numbered_joint_dim
 
     def with_overrides(self, values: dict[str, object], source: str = "--config") -> Config:
         """Return a copy with ``values`` applied, validating keys and types.
@@ -291,6 +298,23 @@ class DatasetContext:
                 **video_ctx,
             )
         allA = np.concatenate(actions)
+        # a dim named per a numbered-joint sequence (e.g. "RJ8.pos", "openarm_joint8",
+        # "left_motor_8.pos") only joins gripper_dims once the data itself confirms it's
+        # a near-binary actuator, not just an ordinary last joint in the sequence (e.g.
+        # a wrist roll) -- see _numbered_joint_last_dim_candidates and
+        # _is_near_binary_numbered_joint_dim.
+        numbered_joint_candidates = [
+            i
+            for i in _numbered_joint_last_dim_candidates(
+                action_names, cfg.numbered_joint_group_min_size
+            )
+            if i not in gripper_dims
+            and _is_near_binary_numbered_joint_dim(
+                allA[:, i], cfg.numbered_joint_gripper_max_unique
+            )
+        ]
+        if numbered_joint_candidates:
+            gripper_dims = sorted(gripper_dims + numbered_joint_candidates)
         # nan-aware: a single non-finite value (sensor glitch, corrupted write) in one
         # episode must not poison the scale for every other episode in the dataset. A
         # plain np.percentile/.std propagates NaN across the *whole* column it appears in,
@@ -781,6 +805,96 @@ def _exclude_gripper_dims(step_p99: np.ndarray, gripper_dims: list[int]) -> np.n
     out = step_p99.copy()
     out[gripper_dims] = np.nan
     return out
+
+
+_NUMBERED_JOINT_RE = re.compile(
+    r"^(?P<prefix>.*?)_?(?P<token>joint|motor|j)_?0*(?P<num>\d+)$", re.IGNORECASE
+)
+_NUMBERED_JOINT_STRIP_SUFFIXES = (".pos",)
+
+
+def _strip_numbered_joint_suffix(name: str) -> str:
+    lower = name.lower()
+    for suffix in _NUMBERED_JOINT_STRIP_SUFFIXES:
+        if lower.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def _numbered_joint_last_dim_candidates(action_names: list[str], min_group_size: int) -> list[int]:
+    """Find the highest-numbered dim of each contiguous, same-prefix numbered-joint
+    sequence (e.g. ``RJ1.pos``..``RJ8.pos``, ``openarm_joint1``..``openarm_joint8``,
+    ``left_motor_1.pos``..``left_motor_8.pos``) -- a candidate for being that arm's
+    gripper actuator, confirmed (or rejected) from the data by
+    :func:`_is_near_binary_numbered_joint_dim`.
+
+    Found by scanning real Hub datasets beyond the existing validation set
+    (``list_datasets(search="openarm", filter="LeRobot")``): several independent
+    OpenArm-based robots (a 7-DOF arm plus one gripper joint) name every joint,
+    including the gripper, with nothing but a per-side sequential index and no word
+    like "gripper"/"trigger"/"finger" at all -- ``ethanCSL/openarm_pringles_lerobot_
+    real_10_v01_to_sim_3cam`` (``RJ1.pos``..``RJ8.pos``/``LJ1.pos``..``LJ8.pos``),
+    ``puppet-robotics/openarm-tile-flip`` (``openarm_joint1``..``openarm_joint8``) and
+    ``largrobotics/openarm_pick_place`` (``left_motor_1.pos``..``left_motor_8.pos``/
+    ``right_motor_1.pos``..``right_motor_8.pos``) are three different naming
+    conventions for the exact same robot family, none matched by any
+    ``_GRIPPER_NAME_KEYWORDS`` entry -- so the gripper's deliberate open/close snap
+    (the same near-binary-actuator pattern ``_exclude_gripper_dims`` already handles
+    for a named gripper) was invisible to it, and on
+    ``ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`` caused every single
+    loaded episode (20/20) to carry a spurious "abrupt action jump(s)" flag, entirely
+    on ``RJ8.pos``/``LJ8.pos``.
+
+    The name alone only narrows the search: any name matching ``<prefix><token>
+    <number>`` (``token`` one of ``joint``/``motor``/the bare single letter ``j``, the
+    three conventions found above) is grouped with every other dim sharing the exact
+    same prefix and token, ignoring the number; a group only produces a candidate (its
+    highest-numbered member) if its numbers form a contiguous run of at least
+    ``min_group_size`` (a real multi-joint arm, not a coincidental one-off name) --
+    this alone doesn't tell a gripper apart from an ordinary last joint (e.g. a wrist
+    roll), which the data-driven confirmation in
+    :func:`_is_near_binary_numbered_joint_dim` is responsible for.
+    """
+    groups: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for i, name in enumerate(action_names):
+        if not name:
+            continue
+        m = _NUMBERED_JOINT_RE.match(_strip_numbered_joint_suffix(name))
+        if not m:
+            continue
+        key = (m.group("prefix").lower(), m.group("token").lower())
+        groups.setdefault(key, []).append((int(m.group("num")), i))
+    candidates = []
+    for members in groups.values():
+        nums = [n for n, _ in members]
+        if len(nums) < min_group_size or len(set(nums)) != len(nums):
+            continue
+        if max(nums) - min(nums) + 1 != len(nums):
+            continue  # gaps -- not a clean, complete joint sequence
+        last_num = max(nums)
+        candidates.append(next(i for n, i in members if n == last_num))
+    return candidates
+
+
+def _is_near_binary_numbered_joint_dim(values: np.ndarray, max_unique: int) -> bool:
+    """Whether ``values`` (one action dim, every loaded frame) looks like a near-binary
+    actuator -- a handful of distinct setpoints, not a continuously-sampled signal --
+    confirming a :func:`_numbered_joint_last_dim_candidates` name match as a real
+    gripper rather than an ordinary numbered joint that happens to be last in its
+    sequence (e.g. a genuine wrist joint).
+
+    Found on the real datasets named in ``_numbered_joint_last_dim_candidates``: the
+    confirmed gripper dims take 3-4 distinct (rounded) values across thousands of
+    loaded frames, while every one of their sibling arm joints -- and every ordinary
+    last-in-sequence joint checked on datasets that don't have this bug (e.g.
+    ``gtgando/openarm_cube_pickplace_v4``'s own last numbered dim before its
+    separately, literally named ``gripper.pos``) -- takes hundreds to thousands.
+    """
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return False
+    n_unique = len(np.unique(np.round(finite, 4)))
+    return 1 < n_unique <= max_unique
 
 
 def _exclude_velocity_dims(step_p99: np.ndarray, velocity_dims: list[int]) -> np.ndarray:

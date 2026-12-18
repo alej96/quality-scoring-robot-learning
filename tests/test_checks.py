@@ -10,6 +10,8 @@ from demoqc.checks import (
     _angular_action_dims,
     _angular_pair_axes,
     _half_quaternion_action_groups,
+    _is_near_binary_numbered_joint_dim,
+    _numbered_joint_last_dim_candidates,
     _quaternion_action_groups,
     evaluate,
 )
@@ -1795,6 +1797,155 @@ def test_smoothness_ignores_dexterous_hand_finger_name_snap():
     jump_result = results[37]
     assert jump_result.metrics["jumps"] == 1
     assert "smoothness" in _checks(jump_result)
+
+
+def _numbered_joint_gripper_dataset() -> Dataset:
+    """Like ``_gripper_snap_dataset``, but the gripper dim takes only two exact,
+    repeated setpoints with no per-frame sensor jitter -- matching a real OpenArm-
+    style dataset's *commanded* action stream (``RJ8.pos``/``LJ8.pos`` on
+    ``ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`` take only 3-4
+    distinct values across the whole dataset), rather than a continuously-jittering
+    sensor reading. Exact, low cardinality is what
+    ``_is_near_binary_numbered_joint_dim`` actually tests for, so a dedicated fixture
+    is needed (``_gripper_snap_dataset``'s own gripper dim has small per-frame
+    jitter, deliberately mimicking a real actuator's encoder noise, which would
+    defeat that specific test).
+    """
+    n = 150  # 5s at FPS
+    t = np.arange(n)
+    n_clean = 36
+    freqs = np.array([1.0, 1.6, 0.6, 2.2, 0.9])
+    amps = np.array([5.0, 3.0, 7.0, 2.0, 6.0])
+    phases0 = np.array([0.3, 1.1, 2.0, 2.9, 4.0])
+
+    def active_dims(idx: int) -> np.ndarray:
+        return amps * np.sin(2 * np.pi * freqs[None, :] * t[:, None] / n + phases0 + 0.01 * idx)
+
+    def gripper_dim(snap_frame: int) -> np.ndarray:
+        g = np.zeros(n)
+        g[snap_frame:] = 1.2
+        return g
+
+    def episode(idx: int, action: np.ndarray) -> Episode:
+        return Episode(
+            index=idx, timestamps=t / FPS, frame_index=t, action=action, state=action.copy()
+        )
+
+    clean = []
+    for i in range(n_clean):
+        act = active_dims(i)
+        grip = gripper_dim(60 + (i % 20))
+        clean.append(episode(i, np.concatenate([act, grip[:, None]], axis=1)))
+
+    # the episode under test: an ordinary grasp snap, same as every clean episode
+    snap_act = active_dims(n_clean + 500)
+    snap_grip = gripper_dim(75)
+    snap_ep = episode(n_clean, np.concatenate([snap_act, snap_grip[:, None]], axis=1))
+
+    # a genuine, unrelated jump on one of the five normal dims must still be caught
+    jump_act = active_dims(n_clean + 501)
+    jump_act[90:, 1] += 10.0
+    jump_grip = gripper_dim(75)
+    jump_ep = episode(n_clean + 1, np.concatenate([jump_act, jump_grip[:, None]], axis=1))
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, snap_ep, jump_ep],
+        action_names=["RJ1.pos", "RJ2.pos", "RJ3.pos", "RJ4.pos", "RJ5.pos", "RJ6.pos"],
+    )
+
+
+def test_numbered_joint_last_dim_candidates_matches_real_openarm_naming_conventions():
+    # Three different real OpenArm-based Hub datasets (a 7-DOF arm plus one gripper
+    # joint) name every joint, including the gripper, with nothing but a per-side
+    # sequential index -- RJ1.pos..RJ8.pos/LJ1.pos..LJ8.pos (ethanCSL/openarm_pringles_
+    # lerobot_real_10_v01_to_sim_3cam), openarm_joint1..openarm_joint8 (puppet-robotics/
+    # openarm-tile-flip) and left_motor_1.pos..left_motor_8.pos (largrobotics/
+    # openarm_pick_place). None contain "gripper"/"trigger"/"finger"/etc.
+    names = [f"RJ{i}.pos" for i in range(1, 9)] + [f"LJ{i}.pos" for i in range(1, 9)]
+    assert _numbered_joint_last_dim_candidates(names, min_group_size=5) == [7, 15]
+
+    names = [f"openarm_joint{i}" for i in range(1, 9)]
+    assert _numbered_joint_last_dim_candidates(names, min_group_size=5) == [7]
+
+    names = [f"left_motor_{i}.pos" for i in range(1, 9)] + [
+        f"right_motor_{i}.pos" for i in range(1, 9)
+    ]
+    assert _numbered_joint_last_dim_candidates(names, min_group_size=5) == [7, 15]
+
+
+def test_numbered_joint_last_dim_candidates_requires_a_full_contiguous_sequence():
+    # A one-off name that happens to match the <prefix><token><number> shape, or a
+    # numbered sequence with a gap, must not produce a candidate -- only a real,
+    # complete multi-joint arm sequence should.
+    short = [f"RJ{i}.pos" for i in range(1, 4)]  # only 3 members
+    assert _numbered_joint_last_dim_candidates(short, min_group_size=5) == []
+
+    gapped = [f"joint{i}" for i in (1, 2, 3, 5, 6)]  # missing joint4
+    assert _numbered_joint_last_dim_candidates(gapped, min_group_size=5) == []
+
+
+def test_is_near_binary_numbered_joint_dim_rejects_a_continuous_joint():
+    # The real gripper dims found on RJ8.pos/LJ8.pos take 3-4 distinct values across
+    # thousands of frames; an ordinary continuously-driven joint that happens to be
+    # last in its numbered sequence (e.g. a genuine wrist roll) takes far more and
+    # must not be mistaken for a gripper.
+    rng = np.random.default_rng(0)
+    gripper_like = np.array([0.0] * 400 + [1.2] * 400 + [0.0] * 400)
+    continuous = np.sin(np.linspace(0, 40, 1200)) + rng.normal(0, 0.001, 1200)
+    assert _is_near_binary_numbered_joint_dim(gripper_like, max_unique=8)
+    assert not _is_near_binary_numbered_joint_dim(continuous, max_unique=8)
+
+
+def test_gripper_dims_matches_numbered_joint_sequence_gripper():
+    # Found on ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam: RJ8.pos/
+    # LJ8.pos are the bimanual OpenArm's gripper joints, the last in each side's
+    # RJ1.pos..RJ8.pos/LJ1.pos..LJ8.pos sequence, with no gripper-related keyword in
+    # either name at all.
+    ds = _numbered_joint_gripper_dataset()
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [5]
+
+
+def test_smoothness_ignores_numbered_joint_sequence_gripper_snap():
+    # Same real dataset as above: 20/20 episodes carried a spurious "abrupt action
+    # jump(s)" smoothness flag, every flagged frame on RJ8.pos or LJ8.pos (confirmed
+    # by inspecting the flagged dim/frame directly), on a dataset whose arm joints
+    # (RJ1.pos..RJ7.pos/LJ1.pos..LJ7.pos) carried no smoothness flags at all.
+    ds = _numbered_joint_gripper_dataset()
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    snap_result = results[36]
+    assert snap_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(snap_result), snap_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
+def test_gripper_dims_rejects_a_numbered_joint_sequence_with_no_binary_actuator():
+    # A dataset whose numbered-joint sequence has no gripper at all (every joint
+    # continuously driven, e.g. a redundant 6-DOF arm) must not have its last joint
+    # mistaken for one -- see Syanyizhe/openarm_move, whose own last-numbered joint
+    # (left_joint_7.pos/right_joint_7.pos) is an ordinary wrist joint; its gripper is
+    # a separately, literally named left_trigger.pos/right_trigger.pos.
+    ds = _numbered_joint_gripper_dataset()
+    # replace the near-binary gripper dim's data with another continuously-moving one
+    for ep in ds.episodes:
+        ep.action[:, 5] = ep.action[:, 1] * 0.37 + 1.0
+        if ep.state is not None:
+            ep.state[:, 5] = ep.action[:, 5]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == []
 
 
 def test_gripper_dims_excludes_ee_pose_group_named_with_a_gripper_frame_qualifier():
