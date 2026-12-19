@@ -1948,6 +1948,37 @@ def test_gripper_dims_rejects_a_numbered_joint_sequence_with_no_binary_actuator(
     assert ctx.gripper_dims == []
 
 
+def test_gripper_chatter_dims_includes_numbered_joint_sequence_gripper():
+    # ctx.gripper_chatter_dims (what check_gripper_chatter actually iterates) was computed
+    # from the name-matched gripper_dims *before* DatasetContext.build later merged in a
+    # numbered-joint-sequence gripper confirmed from the data (RJ8.pos/LJ8.pos and the other
+    # real naming conventions above) -- so a dataset whose gripper has no gripper-related
+    # word in its name at all, like every real OpenArm-family dataset found above, could
+    # never trigger check_gripper_chatter, even if its gripper actually chattered. This is
+    # the deferred follow-up noted in ROADMAP.md for the 2026-12-18 numbered-joint-gripper
+    # smoothness fix.
+    ds = _numbered_joint_gripper_dataset()
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [5]
+    assert ctx.gripper_chatter_dims == [5]
+
+
+def test_gripper_chatter_detected_on_numbered_joint_sequence_gripper():
+    # End-to-end: without the fix above, check_gripper_chatter returns immediately because
+    # ctx.gripper_chatter_dims is empty, so real rapid toggling on a numbered-joint-sequence
+    # gripper goes completely undetected regardless of how chattery it is.
+    ds = _numbered_joint_gripper_dataset()
+    s, e = 60, 90
+    toggle = np.where(np.arange(e - s) % 2 == 0, -0.6, 0.6)
+    chatter_ep = ds.episodes[36]  # the ordinary single-snap episode; replace its snap
+    chatter_ep.action[s:e, 5] = 0.6 + toggle
+    chatter_ep.state[s:e, 5] = chatter_ep.action[s:e, 5]
+
+    results = {r.episode_index: r for r in evaluate(ds)}
+    assert "gripper_chatter" in _checks(results[36])
+    assert all("gripper_chatter" not in _checks(r) for i, r in results.items() if i != 36)
+
+
 def test_gripper_dims_excludes_ee_pose_group_named_with_a_gripper_frame_qualifier():
     # Found on unitreerobotics/G1_Dex1_Hang_Pants: its structured
     # action.left_ee_pose_gripper_base/action.right_ee_pose_gripper_torso sub-features (a
