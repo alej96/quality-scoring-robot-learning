@@ -266,7 +266,6 @@ class DatasetContext:
             )
             and not _is_pose_axis_group_member(name, action_names)
         ]
-        gripper_chatter_dims = _gripper_chatter_dims(gripper_dims, action_names)
         velocity_dims = [
             i for i, name in enumerate(action_names) if name and _is_velocity_command_dim(name)
         ]
@@ -291,7 +290,7 @@ class DatasetContext:
                 step_p99=None,
                 idle_speed=0.0,
                 gripper_dims=gripper_dims,
-                gripper_chatter_dims=gripper_chatter_dims,
+                gripper_chatter_dims=_gripper_chatter_dims(gripper_dims, action_names),
                 velocity_dims=velocity_dims,
                 sync_dims=sync_dims,
                 sync_corr_baseline=sync_corr_baseline,
@@ -315,6 +314,11 @@ class DatasetContext:
         ]
         if numbered_joint_candidates:
             gripper_dims = sorted(gripper_dims + numbered_joint_candidates)
+        # computed from the final gripper_dims (after the numbered-joint-sequence merge
+        # above), not the name-matched list alone, so a numbered-joint gripper actuator
+        # (e.g. "RJ8.pos") is debounce-counted by check_gripper_chatter too -- see
+        # _gripper_chatter_dims.
+        gripper_chatter_dims = _gripper_chatter_dims(gripper_dims, action_names)
         # nan-aware: a single non-finite value (sensor glitch, corrupted write) in one
         # episode must not poison the scale for every other episode in the dataset. A
         # plain np.percentile/.std propagates NaN across the *whole* column it appears in,
