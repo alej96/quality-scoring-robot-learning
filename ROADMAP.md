@@ -9,6 +9,49 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_gripper_chatter` never looking at a numbered-joint-sequence gripper
+      (e.g. `RJ8.pos`/`openarm_joint8`), so rapid open/close toggling on one goes
+      completely undetected.** The deferred follow-up from the numbered-joint-gripper
+      smoothness fix below: `DatasetContext.build` computed `gripper_chatter_dims =
+      _gripper_chatter_dims(gripper_dims, action_names)` right after the name-matched
+      `gripper_dims` list, *before* the block further down that confirms and merges in a
+      numbered-joint-sequence gripper from the data itself (`RJ8.pos`/`LJ8.pos` and the
+      other real OpenArm-family naming conventions found for that fix). `ctx.gripper_dims`
+      ended up correct (`[5]` on a reproduction of the real dataset's shape, confirmed
+      directly), but `ctx.gripper_chatter_dims` -- the list `check_gripper_chatter`
+      actually iterates -- stayed `[]`, so the check returns on its first line regardless
+      of how chattery that gripper's data is: a real false negative, not just a
+      theoretical gap, on every one of the three real OpenArm-family datasets named in
+      that fix if any of them ever has a chattery gripper. Confirmed directly before
+      fixing: `DatasetContext.build(_numbered_joint_gripper_dataset(), Config())` gave
+      `gripper_dims=[5]`, `gripper_chatter_dims=[]`; injecting real rapid toggling into
+      that dataset's dim 5 and running `evaluate()` produced zero flags anywhere. Fixed by
+      moving the `_gripper_chatter_dims` call to after the numbered-joint-sequence merge
+      (the early-return branch with no action data computes it from the name-matched list
+      alone, same as before, since there's no data there to confirm a numbered-joint
+      candidate against anyway). New
+      `tests/test_checks.py::test_gripper_chatter_dims_includes_numbered_joint_sequence_gripper`
+      and `test_gripper_chatter_detected_on_numbered_joint_sequence_gripper` (injects
+      rapid toggling into the existing `_numbered_joint_gripper_dataset` fixture's gripper
+      dim and checks `evaluate()` flags only that episode) both fail without the fix
+      (confirmed: `[] == [5]` and `'gripper_chatter' in set()`). Validated on real data:
+      `ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam` and
+      `largrobotics/openarm_pick_place` still score 100.0/0 flags (no gripper chatter in
+      either, as expected -- this fix only makes the check *able* to fire on their
+      gripper, it doesn't invent a defect that isn't there); `puppet-robotics/openarm-
+      tile-flip` failed to load with a Parquet error unrelated to this change (retried,
+      same error, likely an upstream file issue) so it could not be re-validated this run.
+      `Syanyizhe/openarm_move` (no numbered-joint gripper at all, its gripper is the
+      separately-named `left_trigger.pos`/`right_trigger.pos`) is unaffected, same flags
+      as before. Re-ran the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `shylee/so100_cube`,
+      `jccj/so100_block_in_cup`) at `--max-episodes 20`: scores and flags match the
+      existing Log entries (none of these have a numbered-joint gripper, so this is a
+      no-op for them, as expected); `aaronsu11/so100_lego` hit the Hub's anonymous rate
+      limit this run and wasn't re-checked. `pytest -m network` passes.
+      Follow-up: none known -- `ctx.gripper_dims` and `ctx.gripper_chatter_dims` are now
+      built from the same final, fully-merged gripper dim list everywhere.
+
 - [x] **Fix `check_smoothness` flagging a numbered-joint-sequence robot's gripper
       actuator as an abrupt action jump, invisible to `_GRIPPER_NAME_KEYWORDS` because
       its name carries no gripper-related word at all.** Found by scanning real Hub
@@ -3692,3 +3735,16 @@ Work top-down through **Next up**. Each item should ship in one focused session
   near-binary actuator, so an ordinary last joint in a numbered sequence with a genuine
   gripper named separately (`Syanyizhe/openarm_move`, `gtgando/openarm_cube_
   pickplace_v4`) is correctly left alone. See the "Next up" entry for full details.
+- 2026-12-19: Fixed `check_gripper_chatter` never looking at a numbered-joint-sequence
+  gripper (e.g. `RJ8.pos`), the deferred follow-up from the 2026-12-18 entry above:
+  `ctx.gripper_chatter_dims` was computed from the name-matched `gripper_dims` list
+  *before* `DatasetContext.build` merged in a numbered-joint-sequence gripper confirmed
+  from the data, so the check returned immediately regardless of how chattery that
+  gripper's data was. Moved the `_gripper_chatter_dims` call to after the merge. New
+  tests inject real rapid toggling into the existing numbered-joint-gripper fixture and
+  confirm `evaluate()` now flags it. No real dataset with this specific defect has been
+  found yet, so this closes a detection gap rather than fixing an observed false
+  negative; the three known real numbered-joint-gripper datasets
+  (`ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`,
+  `largrobotics/openarm_pick_place`, re-checked this run) still score 100.0/0 flags, as
+  expected since neither has a chattery gripper. See the "Next up" entry for full details.
