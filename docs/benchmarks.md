@@ -1,6 +1,6 @@
 # demoqc community benchmark
 
-Generated 2026-12-18 with demoqc v0.1.0 (capped at 200 episodes/dataset). Regenerate with `python scripts/benchmark.py`; this also doubles as a regression check for the heuristics — a diff here after a threshold change shows exactly which real datasets moved, and by how much.
+Generated 2026-12-20 with demoqc v0.1.0 (capped at 200 episodes/dataset). Regenerate with `python scripts/benchmark.py`; this also doubles as a regression check for the heuristics — a diff here after a threshold change shows exactly which real datasets moved, and by how much.
 
 | Dataset | Episodes | Frames | Mean score | Median score | Trimmable idle | Dup. groups | Top flags |
 |---|---|---|---|---|---|---|---|
