@@ -9,6 +9,67 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `_is_near_binary_numbered_joint_dim` merging a frozen (barely-moving) joint
+      into `gripper_dims`, because a handful of distinct rounded values can come from a
+      joint's own sensor/encoder noise around one resting position just as easily as
+      from a real gripper's deliberate open/close snap.** Found by scanning real Hub
+      datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
+      search="widowxai")`, then `demoqc score --max-episodes 20` on each -- the WidowX-AI
+      bimanual family's gripper is itself named `left_carriage_joint.pos`/
+      `right_left_carriage_joint.pos`, a naming gap not yet covered, but checking it on
+      ~20 real WidowX-AI datasets turned up something else first):
+      `PraneethSomisetty1/bimanual-widowxai-handover-cube1` and `-cube8` (2-episode
+      recordings, every joint barely moving -- a test/dry-run upload, not a real
+      demonstration) scored mean 76.5/67.5 with `gripper_chatter` x2 on both. Direct
+      inspection (`ctx.gripper_dims`/`ctx.gripper_chatter_dims`, confirmed on
+      `cube1`) found the flagged dim is `right_joint_5.pos` -- an ordinary wrist joint,
+      not a gripper -- wrongly merged by the 2026-12-18
+      `_numbered_joint_last_dim_candidates`/`_is_near_binary_numbered_joint_dim` fix:
+      its whole-dataset range is only 0.0015 rad, which rounds (`np.round(..., 4)`) down
+      to just 5 distinct values -- clearing `numbered_joint_gripper_max_unique` (8) for
+      the wrong reason, since a joint that never moves at all produces exactly the same
+      "few distinct values" signature as a gripper snapping between its open/closed
+      setpoints. `check_gripper_chatter` then read that same sensor noise as the
+      hysteresis-debounced open/close toggling it looks for. Confirmed this doesn't
+      affect the fix's real target: `ethanCSL/openarm_pringles_lerobot_real_10_
+      v01_to_sim_3cam`'s `RJ8.pos`/`LJ8.pos` gripper dims range 1.2-1.3 rad, three
+      orders of magnitude more than the frozen joint, and `largrobotics/
+      openarm_pick_place`'s gripper dims clear it the same way. Fixed by adding a
+      `min_range` parameter to `_is_near_binary_numbered_joint_dim`: a candidate must
+      also span at least `Config.numbered_joint_gripper_min_range` (0.1 rad, well below
+      every confirmed real gripper's range and well above the frozen joint's) across the
+      whole dataset, not just clear the distinct-value-count test. New
+      `tests/test_checks.py::test_is_near_binary_numbered_joint_dim_rejects_a_frozen_joint`
+      and `test_gripper_dims_rejects_a_frozen_numbered_joint_dim` (the existing
+      numbered-joint-gripper fixture with its gripper candidate dim replaced by a tiled
+      low-amplitude noise pattern matching the real `right_joint_5.pos` shape) both fail
+      without this change (confirmed: `ctx.gripper_dims == [5]` instead of `[]`).
+      Validated on the real datasets: `demoqc score PraneethSomisetty1/bimanual-
+      widowxai-handover-cube1 --max-episodes 20` went from mean 76.5 (`gripper_chatter`
+      x2) to 90.0 (`sync` x2 only, pre-existing and unrelated); `-cube8` went from mean
+      67.5 (1/2 episodes below 70, `gripper_chatter` x2) to 87.5 (`sync` x2,
+      `smoothness` x1, 0 below 70). Re-checked `ethanCSL/openarm_pringles_lerobot_
+      real_10_v01_to_sim_3cam` and `largrobotics/openarm_pick_place`: both still score
+      100.0/0 flags, confirming the real gripper detection this guards is untouched.
+      Re-ran the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `shylee/so100_cube`,
+      `jccj/so100_block_in_cup`) at `--max-episodes 20` and `scripts/benchmark.py`'s
+      curated list (`docs/benchmarks.md` regenerated, only the generation date changed):
+      byte-identical scores and flags before/after, confirming this is a no-op whenever
+      a dataset has no numbered-joint candidate this loose yet (`aaronsu11/so100_lego`
+      wasn't re-checked this run). `pytest -m network` passes.
+      Follow-up: the WidowX-AI family's actual gripper (`left_carriage_joint.pos`/
+      `right_left_carriage_joint.pos`, found while investigating this) isn't matched by
+      `_GRIPPER_NAME_KEYWORDS` or by the numbered-joint-sequence detector (it's a
+      separately-named dim, not part of the `joint_0`..`joint_5` sequence) and moves
+      continuously rather than snapping, so it was never confirmed to cause a visible
+      false positive on any real, non-degenerate WidowX-AI dataset checked
+      (`kaixiyao/*`, `yunshuang/*`, `robochad/*`, `young00000/*`, `rdteteam/*` -- no
+      `smoothness`/`gripper_chatter` flags on its carriage-joint dims on any of them).
+      Adding `carriage_joint`/`carriage` as a gripper keyword is a plausible follow-up
+      if a real WidowX-AI dataset ever shows a defect this would catch, but there's no
+      such dataset yet to validate it against.
+
 - [x] **Fix `check_gripper_chatter` never looking at a numbered-joint-sequence gripper
       (e.g. `RJ8.pos`/`openarm_joint8`), so rapid open/close toggling on one goes
       completely undetected.** The deferred follow-up from the numbered-joint-gripper
@@ -3748,3 +3809,15 @@ Work top-down through **Next up**. Each item should ship in one focused session
   (`ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`,
   `largrobotics/openarm_pick_place`, re-checked this run) still score 100.0/0 flags, as
   expected since neither has a chattery gripper. See the "Next up" entry for full details.
+
+- 2026-12-20: Fixed `_is_near_binary_numbered_joint_dim` merging a frozen (barely-moving)
+  joint into `gripper_dims`, since a handful of distinct rounded values can come from
+  sensor noise around a fixed resting position just as easily as a real gripper's snap.
+  Found on `PraneethSomisetty1/bimanual-widowxai-handover-cube1`/`-cube8` (2-episode
+  test/dry-run recordings): `right_joint_5.pos`, an ordinary wrist joint with a
+  0.0015 rad whole-dataset range, was wrongly treated as a gripper and flagged
+  `gripper_chatter` on pure noise (mean score 76.5/67.5). Requiring a candidate to also
+  span `Config.numbered_joint_gripper_min_range` (0.1 rad) fixes both (90.0/87.5,
+  `gripper_chatter` gone) with no change to `ethanCSL/openarm_pringles_lerobot_real_10_
+  v01_to_sim_3cam`/`largrobotics/openarm_pick_place` (still 100.0/0 flags) or the rest of
+  the validation set. `pytest -m network` passes. See "Next up" for detail.
