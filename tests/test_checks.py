@@ -1896,8 +1896,19 @@ def test_is_near_binary_numbered_joint_dim_rejects_a_continuous_joint():
     rng = np.random.default_rng(0)
     gripper_like = np.array([0.0] * 400 + [1.2] * 400 + [0.0] * 400)
     continuous = np.sin(np.linspace(0, 40, 1200)) + rng.normal(0, 0.001, 1200)
-    assert _is_near_binary_numbered_joint_dim(gripper_like, max_unique=8)
-    assert not _is_near_binary_numbered_joint_dim(continuous, max_unique=8)
+    assert _is_near_binary_numbered_joint_dim(gripper_like, max_unique=8, min_range=0.1)
+    assert not _is_near_binary_numbered_joint_dim(continuous, max_unique=8, min_range=0.1)
+
+
+def test_is_near_binary_numbered_joint_dim_rejects_a_frozen_joint():
+    # Found on PraneethSomisetty1/bimanual-widowxai-handover-cube1 (a 2-episode
+    # test/dry-run recording where every joint barely moves): right_joint_5.pos's
+    # whole-dataset range is 0.0015 rad, rounding down to only 5 distinct values from
+    # its own sensor/encoder noise around one resting position -- not a deliberate
+    # snap across a real open/closed range. The distinct-value test alone can't tell
+    # this apart from a genuine gripper, so it must also fail the range test.
+    frozen = np.tile([0.0, 0.0004, 0.0008, 0.0012, 0.0008, 0.0004], 100)
+    assert not _is_near_binary_numbered_joint_dim(frozen, max_unique=8, min_range=0.1)
 
 
 def test_gripper_dims_matches_numbered_joint_sequence_gripper():
@@ -1946,6 +1957,24 @@ def test_gripper_dims_rejects_a_numbered_joint_sequence_with_no_binary_actuator(
             ep.state[:, 5] = ep.action[:, 5]
     ctx = DatasetContext.build(ds, Config())
     assert ctx.gripper_dims == []
+
+
+def test_gripper_dims_rejects_a_frozen_numbered_joint_dim():
+    # Reproduces the real false positive on PraneethSomisetty1/bimanual-widowxai-
+    # handover-cube1: replace the dedicated fixture's gripper candidate (dim 5) with a
+    # joint that never moves beyond its own sensor noise (same shape as the real
+    # right_joint_5.pos: tiny range, a handful of distinct rounded values). Without the
+    # range check, this gets merged into gripper_dims/gripper_chatter_dims the same way
+    # the real false positive did; with it, it's correctly rejected.
+    ds = _numbered_joint_gripper_dataset()
+    for ep in ds.episodes:
+        noise = np.resize([0.0, 0.0004, 0.0008, 0.0012, 0.0008, 0.0004], ep.length)
+        ep.action[:, 5] = noise
+        if ep.state is not None:
+            ep.state[:, 5] = noise
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == []
+    assert ctx.gripper_chatter_dims == []
 
 
 def test_gripper_chatter_dims_includes_numbered_joint_sequence_gripper():

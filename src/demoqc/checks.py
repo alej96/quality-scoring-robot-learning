@@ -124,6 +124,11 @@ class Config:
     numbered_joint_gripper_max_unique: int = 8  # a numbered-joint candidate is only
     # confirmed as a gripper if it takes at most this many distinct (rounded) values
     # across the whole dataset -- see _is_near_binary_numbered_joint_dim
+    numbered_joint_gripper_min_range: float = 0.1  # radians; a numbered-joint candidate
+    # must also move at least this much across the whole dataset, so a joint that
+    # barely moves at all (its few distinct values are sensor/rounding noise around one
+    # resting position, not a deliberate snap across its open/closed range) isn't
+    # mistaken for a gripper -- see _is_near_binary_numbered_joint_dim
 
     def with_overrides(self, values: dict[str, object], source: str = "--config") -> Config:
         """Return a copy with ``values`` applied, validating keys and types.
@@ -309,7 +314,9 @@ class DatasetContext:
             )
             if i not in gripper_dims
             and _is_near_binary_numbered_joint_dim(
-                allA[:, i], cfg.numbered_joint_gripper_max_unique
+                allA[:, i],
+                cfg.numbered_joint_gripper_max_unique,
+                cfg.numbered_joint_gripper_min_range,
             )
         ]
         if numbered_joint_candidates:
@@ -880,11 +887,14 @@ def _numbered_joint_last_dim_candidates(action_names: list[str], min_group_size:
     return candidates
 
 
-def _is_near_binary_numbered_joint_dim(values: np.ndarray, max_unique: int) -> bool:
+def _is_near_binary_numbered_joint_dim(
+    values: np.ndarray, max_unique: int, min_range: float
+) -> bool:
     """Whether ``values`` (one action dim, every loaded frame) looks like a near-binary
-    actuator -- a handful of distinct setpoints, not a continuously-sampled signal --
-    confirming a :func:`_numbered_joint_last_dim_candidates` name match as a real
-    gripper rather than an ordinary numbered joint that happens to be last in its
+    actuator -- a handful of distinct setpoints reached by snapping across a real
+    open/closed range, not a continuously-sampled signal or a joint that simply never
+    moved -- confirming a :func:`_numbered_joint_last_dim_candidates` name match as a
+    real gripper rather than an ordinary numbered joint that happens to be last in its
     sequence (e.g. a genuine wrist joint).
 
     Found on the real datasets named in ``_numbered_joint_last_dim_candidates``: the
@@ -893,12 +903,28 @@ def _is_near_binary_numbered_joint_dim(values: np.ndarray, max_unique: int) -> b
     last-in-sequence joint checked on datasets that don't have this bug (e.g.
     ``gtgando/openarm_cube_pickplace_v4``'s own last numbered dim before its
     separately, literally named ``gripper.pos``) -- takes hundreds to thousands.
+
+    The distinct-value count alone isn't enough, though: found on a real Hub dataset
+    (``PraneethSomisetty1/bimanual-widowxai-handover-cube1``, a 2-episode test/dry-run
+    recording where every joint barely moves at all): ``right_joint_5.pos`` -- an
+    ordinary wrist joint, not a gripper -- has a whole-dataset range of only 0.0015 rad,
+    rounding down to just 5 distinct values purely from its own sensor/encoder noise
+    around one resting position, and was wrongly merged into ``gripper_dims``, which in
+    turn made ``check_gripper_chatter`` report "rapid open/close toggling" on that same
+    noise in both episodes (score 67.5/76.5) -- a real false positive, not a
+    miscalibration on a dataset nothing else flags. A genuine gripper's few distinct
+    values are reached by actually moving across its real open/closed range (0.79-1.39
+    rad on the real ``RJ8.pos``/``LJ8.pos`` gripper dims this fix was built for), so
+    also requiring the dim's own range to clear ``min_range`` rejects the noise-only
+    case while leaving every confirmed real gripper dim untouched.
     """
     finite = values[np.isfinite(values)]
     if finite.size == 0:
         return False
     n_unique = len(np.unique(np.round(finite, 4)))
-    return 1 < n_unique <= max_unique
+    if not (1 < n_unique <= max_unique):
+        return False
+    return float(finite.max() - finite.min()) >= min_range
 
 
 def _exclude_velocity_dims(step_p99: np.ndarray, velocity_dims: list[int]) -> np.ndarray:
