@@ -75,6 +75,10 @@ class Config:
     gripper_chatter_min_toggles: int = (
         4  # that many open/close transitions in the window is chatter
     )
+    gripper_chatter_band_noise_ratio: float = 8.0  # the hysteresis band (see
+    # gripper_hysteresis_frac) must be at least this many times the dim's own median
+    # frame-to-frame step in this episode, or the band is too tight relative to ordinary
+    # sensor jitter to debounce reliably -- see check_gripper_chatter
     camera_dark_mean_max: float = 0.03  # pixel mean below this (0-1 scale) is near-black
     camera_dark_std_max: float = 0.02  # pixel std below this means almost no variation either
     video_decode_max_samples: int = 20  # frames sampled per camera when --decode-video is used
@@ -2234,7 +2238,30 @@ def check_gripper_chatter(
     whose entire range *is* its own noise. `_unused_side_dims` already correctly flags
     this exact dim as unused (its dataset-wide scale sits 6800x below
     `right_gripper_open`'s, confirmed directly, same signature as the arm/eef dims it was
-    built for), it just wasn't consulted here."""
+    built for), it just wasn't consulted here.
+
+    The per-episode "barely moved" exclusion above still lets through a dim whose own
+    span, though it clears that bar, is itself dominated by ordinary frame-to-frame sensor
+    jitter rather than a deliberate open/close excursion -- found on a real Hub dataset
+    (``unitreerobotics/G1_Dex3_Pouring_Dataset``, a dexterous bimanual hand): its
+    ``kLeftHandMiddle0``/``kLeftHandIndex0`` per-finger joints (matched via the
+    ``hand_middle``/``hand_index`` keywords) only ever move 0.01-0.04 rad within any one
+    episode -- fine motor adjustment during the task, not a two-position snap -- so
+    ``gripper_hysteresis_frac``'s 15%-of-span band (as little as ~0.002 rad) ends up no
+    wider than the dim's own median per-frame step in that same episode (confirmed
+    directly: band/median-step ratios of 2.4-6.8 on the four flagged episodes, vs. 20+ on
+    every genuine gripper checked, including this file's own synthetic chatter fixtures),
+    so ordinary jitter crosses the band back and forth repeatedly and reads as "chatter": 4/
+    15 episodes flagged, none actually a deliberate open/close at all. A genuine two-
+    position gripper holds steady near one setpoint for most of any one episode, so its
+    frame-to-frame step is ~0 for the bulk of the episode regardless of how it's driven,
+    giving an effectively infinite band/noise ratio; only a dim making continuous small
+    adjustments has a non-trivial median step to compare against, so this needs no
+    per-robot tuning. Median (not e.g. the 90th percentile) is used deliberately: a brief
+    real chatter burst is a small fraction of a typical episode's frames, so the median
+    stays pinned at the dim's steady-state noise floor even on the episode actually
+    flagged, where a percentile closer to the tail could be pulled up by the chatter
+    itself."""
     if (
         not ctx.gripper_chatter_dims
         or ep.action is None
@@ -2249,8 +2276,12 @@ def check_gripper_chatter(
         span = float(pos.max() - pos.min())
         if not np.isfinite(scale) or span < cfg.gripper_active_frac * scale:
             continue  # gripper barely moved this episode; nothing to debounce or flag
+        band = cfg.gripper_hysteresis_frac * span
+        noise = float(np.median(np.abs(np.diff(pos))))
+        if noise > 0 and band < cfg.gripper_chatter_band_noise_ratio * noise:
+            continue  # band too tight relative to this dim's own jitter to debounce reliably
         mid = (float(pos.max()) + float(pos.min())) / 2
-        state = _hysteresis_state(pos, mid, cfg.gripper_hysteresis_frac * span)
+        state = _hysteresis_state(pos, mid, band)
         edges = np.flatnonzero(np.diff(state.astype(np.int8)) != 0) + 1
         if len(edges) < cfg.gripper_chatter_min_toggles:
             continue
