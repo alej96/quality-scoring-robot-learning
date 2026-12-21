@@ -9,6 +9,69 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_gripper_chatter` flagging a dexterous hand's finger joint whose
+      per-episode open/close span is itself dominated by ordinary sensor jitter, not a
+      deliberate two-position snap.** Found by scanning real Hub datasets beyond the
+      existing validation set (`list_datasets(filter="LeRobot", search="g1")`, then
+      `demoqc score --max-episodes 15` on each): `unitreerobotics/G1_Dex3_Pouring_Dataset`
+      (a bimanual dexterous-hand humanoid) carried a `gripper_chatter` flag on 4/15
+      episodes, on its `kLeftHandMiddle0`/`kLeftHandIndex0` per-finger joints (matched via
+      the existing `hand_middle`/`hand_index` keywords, CamelCase-normalised). Direct
+      inspection of the raw values found these dims never move more than ~0.01-0.04 rad
+      within any one episode -- continuous fine grip adjustment during a pouring task, not
+      a two-position open/close snap -- while `check_gripper_chatter`'s hysteresis band
+      (`gripper_hysteresis_frac`, 15% of the episode's own span) is derived from that same
+      tiny span, so it ends up no wider than the dim's own ordinary frame-to-frame sensor
+      noise: confirmed directly, the band/median-step ratio on the 4 flagged episodes is
+      2.4-6.8, against 20+ on this same dataset's other, genuinely still-between-grasps
+      frames and on every real gripper in the existing validation set and prior
+      gripper_chatter fixes (`shylee/so100_cube`'s `main_gripper`, the numbered-joint
+      OpenArm fixture, `unitreerobotics/G1_Dex1_Assembling_Motor`'s
+      `left_gripper.gripper_pos`/`right_gripper.gripper_pos` -- every episode checked on
+      all of them). The existing per-episode "barely moved" exclusion
+      (`gripper_active_frac * ctx.action_scale[dim]`) doesn't catch this: it compares the
+      episode's span against the dim's *dataset-wide* scale, and this dim's dataset-wide
+      scale is itself small (it never does anything but make small adjustments anywhere in
+      the dataset), so the comparison passes. Fixed by comparing the band directly against
+      this episode's own median absolute frame-to-frame step for that dim
+      (`gripper_chatter_band_noise_ratio`, 8x): a genuine two-position gripper holds
+      steady near one setpoint for most of any episode regardless of how it's driven, so
+      its median step is ~0 (an effectively infinite ratio) -- confirmed directly, every
+      episode of every gripper dim in the validation set and prior fixes clears 20x, none
+      falls under 20x -- while a dim making continuous small adjustments has a non-trivial
+      median to compare against. Median (not e.g. the 90th percentile) is used
+      deliberately: a brief real chatter burst is a small fraction of a typical episode's
+      frames, so the median stays pinned at the steady-state noise floor even on an episode
+      that actually has real chatter, where a percentile nearer the tail could be pulled up
+      by the chatter itself. New
+      `tests/test_checks.py::test_gripper_chatter_ignores_a_dexterous_finger_dominated_by_its_own_jitter`
+      (a synthetic `hand_index0` dim making a small continuous oscillation, reproducing the
+      real dataset's band/noise ratio) fails without this change (confirmed: 13 toggles,
+      flagged) and passes with it. Validated on the real dataset: `demoqc score
+      unitreerobotics/G1_Dex3_Pouring_Dataset --max-episodes 15` went from mean 98.0
+      (`gripper_chatter` x4, `length` x1, `duplicate` x1) to 98.0 (`length` x1, `duplicate`
+      x1 only) -- the genuine near-duplicate-episode and unusually-long-episode flags on
+      this same dataset are unaffected, confirming this only removes the one artifact it
+      targets. Re-ran `unitreerobotics/G1_Dex1_Assembling_Motor --max-episodes 20` (the
+      dataset this file's own `camera` fix validated `gripper_chatter`/`smoothness` flags
+      against): byte-identical to its current (post-dataset-drift) state, 0 `gripper_chatter`
+      flags before and after -- this dataset's real gripper dims all clear the new ratio by
+      20x+, confirmed directly. Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and
+      `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod`/`PraneethSomisetty1/bimanual-widowxai-
+      handover-cube1` (prior real gripper_chatter/numbered-joint-gripper validation
+      datasets): byte-identical mean scores and flag counts before/after on all seven
+      (97.0 / 94.6 / 89.3 / 99.9 / 95.9 / 98.5 / 90.0 -- small drift from the most recent
+      prior Log entries on a few of these reflects the real Hub datasets themselves
+      changing since, confirmed identical with this change stashed out too, not a
+      regression), confirming this is a no-op whenever a dataset has no gripper/hand dim
+      whose own episode-level span is dominated by its own jitter. `pytest -m network`
+      passes.
+      Follow-up: none known -- every gripper/hand dim across the validation set and prior
+      fixes clears the new ratio by a wide margin (20x+), so there's currently no evidence
+      this threshold needs to be any tighter or looser.
+
 - [x] **Fix `_is_near_binary_numbered_joint_dim` merging a frozen (barely-moving) joint
       into `gripper_dims`, because a handful of distinct rounded values can come from a
       joint's own sensor/encoder noise around one resting position just as easily as
@@ -3821,3 +3884,17 @@ Work top-down through **Next up**. Each item should ship in one focused session
   `gripper_chatter` gone) with no change to `ethanCSL/openarm_pringles_lerobot_real_10_
   v01_to_sim_3cam`/`largrobotics/openarm_pick_place` (still 100.0/0 flags) or the rest of
   the validation set. `pytest -m network` passes. See "Next up" for detail.
+
+- 2026-12-21: Fixed `check_gripper_chatter` flagging a dexterous hand's finger joint whose
+  per-episode open/close span is itself dominated by its own sensor jitter, not a
+  deliberate two-position snap. Found on `unitreerobotics/G1_Dex3_Pouring_Dataset`: its
+  `kLeftHandMiddle0`/`kLeftHandIndex0` finger dims only ever move ~0.01-0.04 rad per
+  episode, so the span-derived hysteresis band ends up as narrow as the dim's own ordinary
+  per-frame noise, causing 4/15 episodes to carry a spurious `gripper_chatter` flag.
+  Requiring the band to be at least `Config.gripper_chatter_band_noise_ratio` (8x) the
+  dim's own median per-frame step in that episode fixes it (mean 98.0, `gripper_chatter`
+  gone; `length`/`duplicate` flags on the same dataset unaffected) with byte-identical
+  scores/flags on the full existing validation set plus
+  `unitreerobotics/G1_Dex1_Assembling_Motor`, `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod`
+  and `PraneethSomisetty1/bimanual-widowxai-handover-cube1`. `pytest -m network` passes.
+  See "Next up" for detail.
