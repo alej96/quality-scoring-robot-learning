@@ -2519,6 +2519,43 @@ def test_gripper_chatter(make_dataset):
     assert all("gripper_chatter" not in _checks(r) for i, r in enumerate(results) if i != 3)
 
 
+def _dexterous_finger_jitter_dataset() -> Dataset:
+    """A ``hand_index``-named dim that only ever makes small, continuous positional
+    adjustments (a dexterous hand's fine motor control, not a two-position gripper snap),
+    matching the real ``unitreerobotics/G1_Dex3_Pouring_Dataset``'s
+    ``kLeftHandIndex0``/``kLeftHandMiddle0`` finger joints: dataset-wide range ~0.03 rad,
+    comparable to its own frame-to-frame sensor noise, so the span-derived hysteresis band
+    is no wider than ordinary jitter and crosses it repeatedly with no deliberate open/close
+    ever happening.
+    """
+    n = 300
+    rng = np.random.default_rng(2)
+    t = np.arange(n)
+    arm = 20.0 * np.sin(2 * np.pi * 0.3 * t[:, None] / n) * np.ones((1, 4))
+    finger = 0.18 + 0.012 * np.sin(2 * np.pi * 6.0 * t / FPS) + rng.normal(0, 0.001, n)
+    action = np.concatenate([arm, finger[:, None]], axis=1)
+    ep = Episode(index=0, timestamps=t / FPS, frame_index=t, action=action, state=action.copy())
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[ep],
+        action_names=["joint_0", "joint_1", "joint_2", "joint_3", "hand_index0"],
+    )
+
+
+def test_gripper_chatter_ignores_a_dexterous_finger_dominated_by_its_own_jitter():
+    # Without the band/noise-ratio check, this dim's whole-episode span (~0.03 rad) clears
+    # the "barely moved" bar, so check_gripper_chatter runs its hysteresis counter on a
+    # band (~0.004 rad) that's narrower than the finger's own per-frame noise -- every
+    # small wiggle counts as a toggle. Fails without the fix (confirmed via `git stash` on
+    # just checks.py: 13 toggles, flagged).
+    ds = _dexterous_finger_jitter_dataset()
+    results = evaluate(ds)
+    assert "gripper_chatter" not in _checks(results[0])
+
+
 def test_gripper_chatter_detected_with_grouped_feature_names(make_dataset):
     # Real ALOHA-format datasets store action/observation.state "names" as a dict grouping
     # all dims under one motor-group key, not a flat list (see
