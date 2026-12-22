@@ -9,6 +9,61 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_gripper_chatter` flagging a bimanual gripper's own scripted
+      end-of-episode release gesture, present in nearly every episode of a real dataset,
+      as per-episode chatter.** Found by scanning real Hub datasets beyond the existing
+      validation set (`list_datasets(filter="LeRobot", search="piper")`, then `demoqc
+      score --max-episodes 10` on each): `murobotics/handumi-towel-piper-562-640` (a
+      bimanual towel-folding task) carried a `gripper_chatter` flag on 137/562 episodes
+      (mean score 96.9), all on `right_gripper`/`left_gripper` (dims 13/6). Direct
+      inspection of the raw dim found every episode makes the same two-stage
+      open-close-open-close gesture ("fold the second corner, then put it down and let
+      go") a few seconds before the episode ends -- confirmed directly (every episode
+      has >=1 hysteresis-debounced toggle edge within a few seconds of its own last
+      frame) -- but only some episodes happen to have both sub-events land inside
+      `check_gripper_chatter`'s 1.0s counting window, purely from per-episode timing
+      variance in exactly when that gesture starts. `check_gripper_chatter` had no
+      concept of "this exact toggle pattern recurs across (nearly) every episode of the
+      dataset" -- the same distinguishing signal already used for a scripted/simulated
+      policy's start-of-episode reset (`_dataset_wide_start_transient_dims`) and its
+      shared leading value run (`_dataset_wide_shared_value_prefix_frames`), just never
+      applied to gripper toggling or to the end of an episode. Fixed by adding
+      `_dataset_wide_gripper_release_tail_dims`: for each `gripper_chatter_dims` member,
+      if at least `gripper_chatter_tail_min_frac` (90%, min 5 qualifying episodes) of the
+      dataset's episodes have 2+ toggle edges within the final `gripper_chatter_tail_s`
+      (6.0s) of their own last frame, that trailing cluster is excluded from
+      `check_gripper_chatter`'s sliding-window toggle count dataset-wide, not just for
+      the episodes that happened to cross the threshold. New
+      `tests/test_checks.py::test_gripper_chatter_ignores_a_shared_scripted_release_gesture_but_still_catches_real_chatter`
+      (12 synthetic episodes sharing the same tail gesture, one with its own unrelated,
+      non-recurring chatter burst) fails without this change (confirmed: the shared-tail
+      episodes are wrongly flagged alongside the genuine one) and passes with it, still
+      catching the one real, non-recurring burst. Validated on the real dataset: `demoqc
+      score murobotics/handumi-towel-piper-562-640` (full 562 episodes) went from mean
+      96.9 (`gripper_chatter` x137) to mean 99.8 (`gripper_chatter` x1 -- the one
+      remaining episode, `ep 366`, also carries a genuine `idle` "operator paused" flag;
+      see Follow-up). Re-ran the full existing validation set at `--max-episodes 20`
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) and every
+      prior real gripper_chatter validation dataset
+      (`unitreerobotics/G1_Dex3_Pouring_Dataset`,
+      `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod`, `PraneethSomisetty1/bimanual-widowxai-
+      handover-cube1`, `ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`,
+      `BitRobot/HIW-500-LeRobot`): all unchanged from their last documented scores/flags
+      (modulo ordinary dataset drift already noted in prior entries), confirming genuine
+      gripper_chatter (`BitRobot/HIW-500-LeRobot`'s 6 real flags) is still caught and
+      this is a no-op whenever a dataset has no such recurring tail pattern. `pytest -m
+      network` passes.
+      Follow-up: `murobotics/handumi-towel-piper-562-640` also makes a second,
+      similarly scripted-looking open-close-open-close gesture around the episode's
+      *middle* third (a second fold-corner grasp), which this fix's purely
+      last-frame-anchored window doesn't reliably cover -- `ep 366`'s remaining flag is
+      this gesture landing just outside the 6.0s tail window after an unrelated
+      mid-episode operator pause stretched the episode. Detecting "this toggle pattern
+      recurs at roughly the same *fraction* of every episode" generally (not just
+      anchored at the very end) would close this gap but needs more real multi-gesture
+      datasets to calibrate against than this session found.
+
 - [x] **Fix `check_gripper_chatter` flagging a dexterous hand's finger joint whose
       per-episode open/close span is itself dominated by ordinary sensor jitter, not a
       deliberate two-position snap.** Found by scanning real Hub datasets beyond the
@@ -3898,3 +3953,15 @@ Work top-down through **Next up**. Each item should ship in one focused session
   `unitreerobotics/G1_Dex1_Assembling_Motor`, `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod`
   and `PraneethSomisetty1/bimanual-widowxai-handover-cube1`. `pytest -m network` passes.
   See "Next up" for detail.
+
+- 2026-12-21: Fixed `check_gripper_chatter` flagging a bimanual gripper's own scripted
+  end-of-episode release gesture, present in nearly every episode of a real dataset, as
+  per-episode chatter. Found on `murobotics/handumi-towel-piper-562-640` (a bimanual
+  towel-folding task): 137/562 episodes carried a `gripper_chatter` flag, every one on the
+  same two-stage open-close-open-close "put it down and let go" gesture a few seconds
+  before the episode ends, present in every episode but landing inside the 1.0s counting
+  window only some of the time. Excluding a toggle cluster that recurs within the final
+  6.0s of nearly every episode (`_dataset_wide_gripper_release_tail_dims`) drops the
+  flagged count to 1/562 (mean 96.9 -> 99.8) with the full existing validation set and
+  every prior real gripper_chatter validation dataset unchanged. `pytest -m network`
+  passes. See "Next up" for detail.
