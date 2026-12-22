@@ -79,6 +79,11 @@ class Config:
     # gripper_hysteresis_frac) must be at least this many times the dim's own median
     # frame-to-frame step in this episode, or the band is too tight relative to ordinary
     # sensor jitter to debounce reliably -- see check_gripper_chatter
+    gripper_chatter_tail_s: float = 6.0  # window at the end of the episode checked for a
+    # recurring scripted release gesture -- see _dataset_wide_gripper_release_tail_dims
+    gripper_chatter_tail_min_frac: float = 0.9  # that many toggling episodes must have the
+    # burst land in the final gripper_chatter_tail_s seconds before it's treated as a
+    # dataset-wide release gesture rather than per-episode chatter
     camera_dark_mean_max: float = 0.03  # pixel mean below this (0-1 scale) is near-black
     camera_dark_std_max: float = 0.02  # pixel std below this means almost no variation either
     video_decode_max_samples: int = 20  # frames sampled per camera when --decode-video is used
@@ -219,6 +224,11 @@ class DatasetContext:
     # _GRIPPER_NAME_KEYWORDS ("*gripper*", or a VR-teleop controller's "*trigger*"/"*squeeze*")
     gripper_chatter_dims: list[int] = field(default_factory=list)  # subset of gripper_dims
     # actually used by check_gripper_chatter -- see _gripper_chatter_dims
+    gripper_release_tail_dims: frozenset[int] = frozenset()  # gripper_chatter_dims members
+    # whose toggle edges in the final gripper_chatter_tail_s seconds of the episode are
+    # excluded from the chatter window count -- a recorder's/task's own scripted release
+    # gesture at the end of nearly every episode, not per-episode anxious chatter -- see
+    # _dataset_wide_gripper_release_tail_dims
     velocity_dims: list[int] = field(default_factory=list)  # action dims that are a
     # commanded rate/velocity rather than a position/pose -- see _is_velocity_command_dim
     sync_dims: tuple[list[int], list[int]] | None = None  # matched (action, state) dim indices
@@ -376,6 +386,9 @@ class DatasetContext:
         if unused_side_dims:
             unused_side_set = frozenset(unused_side_dims)
             gripper_chatter_dims = [i for i in gripper_chatter_dims if i not in unused_side_set]
+        gripper_release_tail_dims = _dataset_wide_gripper_release_tail_dims(
+            ds.episodes, gripper_chatter_dims, scale, cfg
+        )
         step_p99 = _exclude_noise_dominated_dims(step_p99, cfg.smoothness_dim_outlier_z)
         step_p99 = _exclude_scale_outlier_dims(
             step_p99, scale_for_outliers, cfg.smoothness_dim_outlier_z
@@ -415,6 +428,7 @@ class DatasetContext:
             idle_speed=idle_speed,
             gripper_dims=gripper_dims,
             gripper_chatter_dims=gripper_chatter_dims,
+            gripper_release_tail_dims=gripper_release_tail_dims,
             velocity_dims=velocity_dims,
             sync_dims=sync_dims,
             angular_dims=angular_dims,
@@ -2207,6 +2221,70 @@ def _max_in_window(times: np.ndarray, window_s: float) -> int:
     return best
 
 
+def _gripper_toggle_edges(pos: np.ndarray, scale: float, cfg: Config) -> np.ndarray | None:
+    """Hysteresis-debounced open/close toggle edges (frame indices) for one gripper dim's
+    episode trace, or ``None`` if the gripper barely moved this episode or its hysteresis
+    band can't be trusted against the dim's own jitter -- see ``check_gripper_chatter``."""
+    span = float(pos.max() - pos.min())
+    if not np.isfinite(scale) or span < cfg.gripper_active_frac * scale:
+        return None
+    band = cfg.gripper_hysteresis_frac * span
+    noise = float(np.median(np.abs(np.diff(pos))))
+    if noise > 0 and band < cfg.gripper_chatter_band_noise_ratio * noise:
+        return None
+    mid = (float(pos.max()) + float(pos.min())) / 2
+    state = _hysteresis_state(pos, mid, band)
+    return np.flatnonzero(np.diff(state.astype(np.int8)) != 0) + 1
+
+
+def _dataset_wide_gripper_release_tail_dims(
+    episodes: list[Episode],
+    gripper_chatter_dims: list[int],
+    scale: np.ndarray,
+    cfg: Config,
+) -> frozenset[int]:
+    """Gripper dims whose toggle edges cluster in the final ``gripper_chatter_tail_s``
+    seconds of nearly every episode (``gripper_chatter_tail_min_frac``, min 5 qualifying
+    episodes) -- a recorder's or task's own scripted release gesture at the end of every
+    demo, not an idiosyncratic per-episode chatter burst.
+
+    Found on a real Hub dataset beyond the existing validation set
+    (``murobotics/handumi-towel-piper-562-640``, a bimanual towel-folding task, via
+    ``list_datasets(filter="LeRobot", search="piper")``): 137/562 episodes carried a
+    ``gripper_chatter`` flag on `right_gripper`` (mean score 96.9). Direct inspection of
+    the raw dim found every episode makes the same two-stage open-close-open-close "fold
+    the second corner, then put it down and let go" gesture a few seconds before the
+    episode ends -- confirmed directly on a 10-episode sample (every one has >=1 toggle
+    edge within ``gripper_chatter_tail_s`` of its own last frame) -- but only some
+    episodes happen to have both sub-events land inside ``check_gripper_chatter``'s 1.0s
+    counting window, purely from per-episode timing variance in exactly when that
+    gesture starts. The rest of each episode (an earlier, genuine single grasp near the
+    start) is unaffected, and a dim with no such dataset-wide tail pattern is unaffected
+    entirely, so this is a no-op whenever a dataset's gripper simply opens/closes once
+    and stays wherever the episode happens to end. ``gripper_chatter_tail_s`` (6.0s, well
+    past this dataset's own 1-5s observed range) drops the flagged count to 9/562;
+    the last few are a second, distinct recurring gesture around the episode's *middle*
+    third rather than its tail, a known limitation of anchoring purely to the episode's
+    last frame (see ROADMAP.md)."""
+    tail_dims: set[int] = set()
+    for dim in gripper_chatter_dims:
+        total = 0
+        tail_hits = 0
+        for ep in episodes:
+            if ep.action is None or ep.length < 5:
+                continue
+            edges = _gripper_toggle_edges(ep.action[:, dim], scale[dim], cfg)
+            if edges is None:
+                continue
+            total += 1
+            tail_start = ep.timestamps[-1] - cfg.gripper_chatter_tail_s
+            if int(np.sum(ep.timestamps[edges] >= tail_start)) >= 2:
+                tail_hits += 1
+        if total >= 5 and tail_hits >= cfg.gripper_chatter_tail_min_frac * total:
+            tail_dims.add(dim)
+    return frozenset(tail_dims)
+
+
 def check_gripper_chatter(
     ep: Episode, ctx: DatasetContext, cfg: Config, out: EpisodeResult
 ) -> None:
@@ -2261,7 +2339,14 @@ def check_gripper_chatter(
     real chatter burst is a small fraction of a typical episode's frames, so the median
     stays pinned at the dim's steady-state noise floor even on the episode actually
     flagged, where a percentile closer to the tail could be pulled up by the chatter
-    itself."""
+    itself.
+
+    A dim that clears every exclusion above can still have its toggle edges fall mostly
+    within a dataset-wide scripted/habitual release gesture at the very end of the
+    episode (``ctx.gripper_release_tail_dims``, see
+    ``_dataset_wide_gripper_release_tail_dims``): those edges are dropped before counting
+    toggles in the sliding window, since the same gesture recurring in nearly every
+    episode is a property of the task/recorder, not this one demo's anxious squeeze."""
     if (
         not ctx.gripper_chatter_dims
         or ep.action is None
@@ -2272,17 +2357,15 @@ def check_gripper_chatter(
     worst_count, worst_dim = 0, None
     for dim in ctx.gripper_chatter_dims:
         pos = ep.action[:, dim]
-        scale = ctx.action_scale[dim]
-        span = float(pos.max() - pos.min())
-        if not np.isfinite(scale) or span < cfg.gripper_active_frac * scale:
-            continue  # gripper barely moved this episode; nothing to debounce or flag
-        band = cfg.gripper_hysteresis_frac * span
-        noise = float(np.median(np.abs(np.diff(pos))))
-        if noise > 0 and band < cfg.gripper_chatter_band_noise_ratio * noise:
-            continue  # band too tight relative to this dim's own jitter to debounce reliably
-        mid = (float(pos.max()) + float(pos.min())) / 2
-        state = _hysteresis_state(pos, mid, band)
-        edges = np.flatnonzero(np.diff(state.astype(np.int8)) != 0) + 1
+        edges = _gripper_toggle_edges(pos, ctx.action_scale[dim], cfg)
+        if edges is None:
+            continue  # gripper barely moved, or its band is too tight to debounce reliably
+        if dim in ctx.gripper_release_tail_dims:
+            # a scripted/habitual release gesture at the end of nearly every episode of
+            # this dataset, not this episode's own chatter -- see
+            # _dataset_wide_gripper_release_tail_dims
+            tail_start = ep.timestamps[-1] - cfg.gripper_chatter_tail_s
+            edges = edges[ep.timestamps[edges] < tail_start]
         if len(edges) < cfg.gripper_chatter_min_toggles:
             continue
         count = _max_in_window(ep.timestamps[edges], cfg.gripper_chatter_window_s)

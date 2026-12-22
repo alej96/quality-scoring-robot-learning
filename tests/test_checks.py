@@ -16,7 +16,7 @@ from demoqc.checks import (
     evaluate,
 )
 from demoqc.dataset import Dataset, Episode, load_dataset
-from tests.conftest import FPS, EpisodeSpec, clean_specs
+from tests.conftest import FPS, GRIPPER_DIM, EpisodeSpec, clean_specs
 
 
 def _results(make_dataset, specs):
@@ -2749,6 +2749,59 @@ def test_gripper_chatter_ignores_a_frozen_unused_side_gripper_but_still_catches_
         "left_joint_3",
         "left_gripper",
     ]
+
+    results = {r.episode_index: r for r in evaluate(ds)}
+    assert "gripper_chatter" in _checks(results[7])
+    assert all("gripper_chatter" not in _checks(r) for i, r in results.items() if i != 7)
+
+
+def _gripper_dim_with_scripted_release_tail(n: int, seed: int) -> np.ndarray:
+    """A gripper trace with one ordinary early grasp (open, hold, close) followed, a few
+    frames before the episode's own last frame, by a two-stage open-close-open-close
+    "put it down and let go" gesture -- the same shape every episode of a synthetic
+    dataset built from this shares, with a couple of frames of per-episode jitter in
+    exactly where it starts, mirroring real recorder timing variance."""
+    rng = np.random.default_rng(seed)
+    pos = np.zeros(n)
+    pos[40:55] = np.linspace(0, 40, 15)
+    pos[55:70] = np.linspace(40, 0, 15)
+    tail = np.concatenate(
+        [
+            np.linspace(0, 35, 5),
+            np.linspace(35, 0, 5),
+            np.linspace(0, 30, 5),
+            np.linspace(30, 0, 5),
+        ]
+    )
+    jitter = int(rng.integers(0, 3))
+    start = n - len(tail) - jitter
+    pos[start : start + len(tail)] = tail
+    return pos
+
+
+def test_gripper_chatter_ignores_a_shared_scripted_release_gesture_but_still_catches_real_chatter(
+    make_dataset,
+):
+    # Found on murobotics/handumi-towel-piper-562-640 (a bimanual towel-folding task, via
+    # list_datasets(filter="LeRobot", search="piper")): 137/562 episodes carried a
+    # gripper_chatter flag on right_gripper. Direct inspection found the same two-stage
+    # open-close-open-close "put the towel down and let go" gesture in every episode,
+    # always within a few seconds of the episode's own last frame -- only some happened
+    # to have both sub-events land inside the 1.0s counting window, purely from
+    # per-episode timing variance in exactly when that gesture starts. See
+    # _dataset_wide_gripper_release_tail_dims. Episodes are long enough (20s+) to leave
+    # room for a genuine, non-recurring chatter burst well clear of gripper_chatter_tail_s.
+    specs = [EpisodeSpec(seconds=20.0 + 0.3 * (i % 4), seed=i) for i in range(12)]
+    ds = load_dataset(make_dataset(specs))
+    for i, ep in enumerate(ds.episodes):
+        tail = _gripper_dim_with_scripted_release_tail(ep.length, seed=i)
+        ep.action[:, GRIPPER_DIM] = tail
+        ep.state[:, GRIPPER_DIM] = tail
+    # episode 7 also has its own, non-recurring chatter burst well clear of both the
+    # early grasp and the shared tail -- a real anxious squeeze must still be caught
+    toggle = np.where(np.arange(15) % 2 == 0, 0.0, 40.0)
+    ds.episodes[7].action[150:165, GRIPPER_DIM] = toggle
+    ds.episodes[7].state[150:165, GRIPPER_DIM] = toggle
 
     results = {r.episode_index: r for r in evaluate(ds)}
     assert "gripper_chatter" in _checks(results[7])
