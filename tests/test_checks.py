@@ -959,6 +959,79 @@ def test_smoothness_ignores_a_scripted_mid_episode_release_of_varying_magnitude(
     assert results[20].metrics["jumps"] == 1
 
 
+def _redundant_pose_start_glitch_dataset() -> Dataset:
+    """A synthetic dataset with several redundant "pose" dims (the same underlying motion
+    reported more than once, e.g. a joint angle plus its forward-kinematics-derived
+    end-effector/camera pose) where frame 0 of most episodes is a stale, not-yet-converged
+    sample -- producing a huge frame-0-to-frame-1 step, but on a *different* one of the
+    redundant dims each time, never the same dim twice in a row.
+
+    Found on a real Hub dataset (``unitreerobotics/G1_WBT_Inspire_Sort_Fruit``, a bimanual
+    whole-body-tracking humanoid whose 78-dim action space reports the same few physical
+    joints again as derived end-effector/torso/camera poses in two reference frames): 10/15
+    episodes carried a `smoothness` "1 abrupt action jump(s)" flag, always at step-index 0,
+    but on an essentially random subset of the redundant pose dims each time (confirmed
+    directly: dims 34/46/70 on one episode, dims 37/47/61/71 on another, no two episodes
+    sharing the same flagged set). Frame 0's own raw value is an outlier relative to the
+    rest of that same episode (e.g. one dim's frame-1 value clusters 0.13-0.21 across every
+    episode, while its frame-0 value ranges -0.10 to 0.49) -- consistent with the state
+    estimator/forward-kinematics pipeline behind these derived poses not having converged
+    at the very first logged sample. Because *which* dim gets hit varies every episode, no
+    single dim ever reaches ``_dataset_wide_start_transient_dims``'s own ``min_frac`` (0.9)
+    on its own, even though virtually every episode shows this same single-frame glitch
+    somewhere.
+    """
+    n = 300
+    t = np.arange(n)
+    n_total = 20
+    rng = np.random.default_rng(0)
+
+    def active_dims(idx: int) -> np.ndarray:
+        d0 = 5.0 * np.sin(2 * np.pi * t / n + 0.05 * idx)
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        d2 = 3.0 * np.sin(2 * np.pi * 0.8 * t / n + 1.1 + 0.05 * idx)
+        d3 = 3.5 * np.sin(2 * np.pi * 1.1 * t / n + 1.9 + 0.05 * idx)
+        return np.stack([d0, d1, d2, d3], axis=1)
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    # 15/20 (75%) episodes get a start-frame glitch, rotating which of the 3 redundant
+    # dims (1, 2, 3) it lands on -- each one individually hit on only 5/20 (25%) episodes,
+    # well under the per-dim dataset-wide min_frac.
+    glitch_idx = [i for i in range(n_total) if i % 4 != 0]
+    glitch_dims = [1 + (i % 3) for i in range(n_total)]
+
+    # a genuine jump well after the episode has settled -- must still be caught, whether
+    # or not that episode also happens to have the start-frame glitch
+    episodes = []
+    for i in range(n_total):
+        act = active_dims(i).copy()
+        if i in glitch_idx:
+            act[0, glitch_dims[i]] += rng.choice([-1, 1]) * 6.0
+        if i == n_total - 1:
+            act[150:, 1] += 3.0
+        episodes.append(episode(i, act))
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=episodes,
+    )
+
+
+def test_smoothness_ignores_a_start_frame_glitch_that_lands_on_a_different_dim_each_time():
+    results = {r.episode_index: r for r in evaluate(_redundant_pose_start_glitch_dataset())}
+
+    for i in range(19):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+    # a genuine jump well after the episode has settled is still flagged
+    assert results[19].metrics["jumps"] == 1
+
+
 def test_shared_value_prefix_is_scoped_per_task():
     """The shared-prefix detector must compare episodes within the same task, not across
     the whole dataset -- found while fixing the real ``metaworld_mt50`` dataset (50
