@@ -9,6 +9,72 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a single-frame, first-sample glitch at the start
+      of nearly every episode as an "abrupt action jump," when it lands on a different
+      action dim each time.** Found by scanning real Hub datasets beyond the existing
+      validation set (`list_datasets(filter="LeRobot", search="g1 ...")` plus a scan of
+      `pick`/`fold`/`insert`/`stack`/`pour`/`sort`/`wipe`/`drawer`/`block` across LeRobot
+      datasets, scoring ~25 with `demoqc score --max-episodes 15`):
+      `unitreerobotics/G1_WBT_Inspire_Sort_Fruit` (a bimanual whole-body-tracking humanoid
+      whose 78-dim action space reports the same handful of physical joints a second and
+      third time as forward-kinematics-derived end-effector/torso/camera poses in two
+      reference frames) carried a `smoothness` "1 abrupt action jump(s)" flag on 10/15
+      episodes (mean score 96.3), always at step-index 0, but on a different, essentially
+      random subset of the redundant pose dims each time (confirmed directly: dims
+      34/46/70 flagged on one episode, dims 37/47/61/71 on another, no two episodes
+      sharing the same flagged set). Direct inspection found frame 0's own raw value is an
+      outlier relative to the rest of that same episode -- e.g. one dim's frame-1 value
+      clusters 0.13-0.21 across every episode of the dataset, while its frame-0 value
+      ranges -0.10 to 0.49 -- consistent with the state estimator/forward-kinematics
+      pipeline behind these derived poses not having converged yet at the very first
+      logged sample. The existing `_dataset_wide_start_transient_dims` fix (same "scripted
+      reset" signature, added for `lerobot/aloha_sim_insertion_scripted`) requires the
+      *same* dim to recur across `start_transient_min_frac` (0.9) of episodes, so it never
+      fires here: no individual dim is hit on more than 5/15 (33%) episodes even though
+      virtually every episode shows this exact single-frame glitch somewhere. Fixed by
+      adding `_dataset_wide_start_frame_glitch`: if at least `start_frame_glitch_min_frac`
+      (0.5, deliberately lower than the per-dim test's 0.9, since no individual dim's own
+      count would ever clear that bar for this defect) of episodes have a big step on
+      *any* action dim at step-index 0 (not a window -- only the very first step, the one
+      sample an unconverged estimator would specifically produce), that first step is
+      suppressed dataset-wide for every dim, every episode. New
+      `tests/test_checks.py::test_smoothness_ignores_a_start_frame_glitch_that_lands_on_a_different_dim_each_time`
+      (3 redundant dims, the glitch rotating between them across 75% of episodes, well
+      under the per-dim 0.9 bar for any one of them) fails without this change (confirmed:
+      episode 1 wrongly flagged) and passes with it, still catching a genuine mid-episode
+      jump on the one episode that has one. Validated on the real dataset: `demoqc score
+      unitreerobotics/G1_WBT_Inspire_Sort_Fruit` (full 200 episodes) went from mean 96.5
+      (`smoothness` x130, nearly all "abrupt action jump(s)" at step-index 0) to mean 99.7
+      (`smoothness` x8, the remainder now at mid-episode frames 188-1173, 2 of them "much
+      jerkier than peers" rather than a jump -- confirmed directly these are genuine,
+      unrelated flags, not the start-frame artifact). Re-ran the full existing validation
+      set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) and six prior real smoothness/
+      gripper_chatter validation datasets (`unitreerobotics/G1_Dex3_Pouring_Dataset`,
+      `RoboCOIN/AI2_Alphabot_2_pick_stirring_rod`,
+      `PraneethSomisetty1/bimanual-widowxai-handover-cube1`,
+      `ethanCSL/openarm_pringles_lerobot_real_10_v01_to_sim_3cam`,
+      `BitRobot/HIW-500-LeRobot`, `lerobot/aloha_sim_insertion_scripted`) at
+      `--max-episodes 20`: byte-identical scores and flags before/after on every one,
+      confirming this is a no-op whenever a dataset has no dataset-wide first-sample
+      glitch scattered across several dims. `pytest -m network` passes.
+      Follow-up: while scanning for this, also found
+      `unitreerobotics/G1_Dex1_Insert_Electronic_Components` carries `smoothness` "abrupt
+      action jump(s)" on 13/15 episodes (mean 90.3), but from a different cause: its
+      lower-body/waist/torso-balance dims (a whole-body humanoid's stance, not the
+      teleoperated arms) have tiny but real, continuous motion whose step size is itself
+      physically tiny (confirmed: flagged steps are 0.003-0.005 rad, under a third of a
+      degree) -- too small to look like a defect to a human, but not a clean dataset-wide
+      outlier either of `_exclude_noise_dominated_dims`/`_exclude_scale_outlier_dims`'s
+      robust z-score tests, since this dataset's ~30 redundant leg/waist/torso/camera-pose
+      dims are themselves similarly small-scale and form too large a cluster for the
+      z-score to see any one of them as an outlier (the same "large minority shifts the
+      median" problem `_unused_side_dims` was built to fix for a frozen bimanual side, but
+      here the cluster isn't frozen, just quasi-static balance noise, so that exact fix
+      doesn't apply either). Needs a calibration dataset beyond this one humanoid to find
+      the right general signal rather than hard-coding this robot's own dim names.
+
 - [x] **Fix `check_gripper_chatter` flagging a bimanual gripper's own scripted
       end-of-episode release gesture, present in nearly every episode of a real dataset,
       as per-episode chatter.** Found by scanning real Hub datasets beyond the existing
@@ -3965,3 +4031,18 @@ Work top-down through **Next up**. Each item should ship in one focused session
   flagged count to 1/562 (mean 96.9 -> 99.8) with the full existing validation set and
   every prior real gripper_chatter validation dataset unchanged. `pytest -m network`
   passes. See "Next up" for detail.
+
+- 2026-12-23: Fixed `check_smoothness` flagging a single-frame, first-sample glitch at the
+  start of nearly every episode as an "abrupt action jump," when it lands on a different
+  action dim each time. Found on `unitreerobotics/G1_WBT_Inspire_Sort_Fruit` (a bimanual
+  whole-body-tracking humanoid with a heavily redundant, 78-dim action space): 10/15
+  episodes (130/200 on the full dataset) carried the flag, always at step-index 0, but on a
+  different redundant pose dim each time, so the existing per-dim
+  `_dataset_wide_start_transient_dims` fix (which requires the *same* dim to recur) never
+  caught it. Adding `_dataset_wide_start_frame_glitch`, which looks for a big step on *any*
+  dim at step-index 0 across a lower `min_frac` (0.5, vs. the per-dim test's 0.9) of
+  episodes, drops the full-dataset mean from 96.5 (`smoothness` x130) to 99.7 (`smoothness`
+  x8, all genuine mid-episode flags) with byte-identical scores/flags on the full existing
+  validation set and six prior real smoothness/gripper_chatter validation datasets.
+  `pytest -m network` passes. See "Next up" for detail and a follow-up found on
+  `unitreerobotics/G1_Dex1_Insert_Electronic_Components`.
