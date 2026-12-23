@@ -109,6 +109,13 @@ class Config:
     # defect, once it's "big" there in at least start_transient_min_frac of the episodes
     start_transient_min_frac: float = 0.9  # see start_transient_window_frames; see also
     # _dataset_wide_start_transient_dims
+    start_frame_glitch_min_frac: float = 0.5  # a big step on *some* action dim at the
+    # very first step of the episode (step-index 0 only, not a window), in at least this
+    # fraction of episodes, is a dataset-wide first-sample glitch (e.g. a state estimator
+    # that hasn't converged yet) even when it's a different dim each time -- see
+    # _dataset_wide_start_frame_glitch. Lower than start_transient_min_frac since the
+    # defect this catches is specifically one where no single dim ever gets hit often
+    # enough on its own to clear that higher per-dim bar.
     shared_value_prefix_tol: float = 1e-3  # a dim's leading run of frames counts as a
     # dataset-wide shared (scripted) trajectory prefix if its raw value stays within this
     # fraction of the dim's own scale across start_transient_min_frac of the episodes --
@@ -248,6 +255,10 @@ class DatasetContext:
     # "big" in nearly every episode of the dataset -- a scripted/simulated policy resetting
     # to the same pose before each recording, not an individual demo's jerky start -- see
     # _dataset_wide_start_transient_dims
+    start_frame_glitch: bool = False  # whether *some* action dim (a different one each
+    # time) has a big step at the episode's very first step in enough episodes to be a
+    # dataset-wide first-sample glitch rather than per-episode jerkiness -- see
+    # _dataset_wide_start_frame_glitch
     shared_prefix_frames: dict[str | None, np.ndarray] = field(default_factory=dict)  # per-
     # task (None if the dataset has no per-episode task string) dict of per-dim leading-
     # frame counts whose raw action value is shared within that task group (a scripted
@@ -411,6 +422,9 @@ class DatasetContext:
             cfg.start_transient_window_frames,
             cfg.start_transient_min_frac,
         )
+        start_frame_glitch = _dataset_wide_start_frame_glitch(
+            step_arrays, step_p99, cfg.spike_factor, cfg.start_frame_glitch_min_frac
+        )
         shared_prefix_frames = _dataset_wide_shared_value_prefix_frames(
             actions, tasks, scale, cfg.start_transient_min_frac, cfg.shared_value_prefix_tol
         )
@@ -437,6 +451,7 @@ class DatasetContext:
             quaternion_groups=quaternion_groups,
             half_quaternion_groups=half_quaternion_groups,
             start_transient_dims=start_transient_dims,
+            start_frame_glitch=start_frame_glitch,
             shared_prefix_frames=shared_prefix_frames,
             stale_state_baseline=stale_state_baseline,
             sync_corr_baseline=sync_corr_baseline,
@@ -1462,6 +1477,50 @@ def _suppress_start_transient(
         big[:w, d] = False
 
 
+def _dataset_wide_start_frame_glitch(
+    step_arrays: list[np.ndarray],
+    step_p99: np.ndarray,
+    spike_factor: float,
+    min_frac: float,
+) -> bool:
+    """Whether at least ``min_frac`` of the dataset's episodes have a big step (exceeding
+    ``spike_factor * step_p99``) on *some* action dim at the episode's very first step
+    (step-index 0 only) -- regardless of which dim, unlike
+    ``_dataset_wide_start_transient_dims``'s per-dim recurrence test.
+
+    Found on a real Hub dataset (``unitreerobotics/G1_WBT_Inspire_Sort_Fruit``, a bimanual
+    whole-body-tracking humanoid whose 78-dim action space reports the same handful of
+    physical joints a second and third time as forward-kinematics-derived end-effector/
+    torso/camera poses in two reference frames): 10/15 episodes carried a `smoothness` "1
+    abrupt action jump(s)" flag, always at step-index 0, but scattered across a different,
+    essentially random subset of the redundant pose dims each time (confirmed directly:
+    dims 34/46/70 flagged on one episode, dims 37/47/61/71 on another, no two episodes
+    sharing the same flagged set). Direct inspection found frame 0's own raw value is an
+    outlier relative to the rest of that same episode -- e.g. one dim's frame-1 value
+    clusters 0.13-0.21 across every episode of the dataset, while its frame-0 value ranges
+    -0.10 to 0.49 -- consistent with the state estimator/forward-kinematics pipeline behind
+    these derived poses not having converged yet at the very first logged sample, so
+    whichever dims happen to differ most from the episode's actual start pose register a
+    "jump" from that one throwaway sample. Because *which* dim gets hit varies episode to
+    episode, no single dim ever reaches ``_dataset_wide_start_transient_dims``'s own
+    ``min_frac`` (0.9) on its own, even though virtually every episode shows this same
+    single-frame glitch somewhere -- ``min_frac`` here (0.5) is deliberately lower, since
+    the defect this is built for is specifically one where no individual dim's own count
+    would ever clear a higher bar. Restricted to step-index 0 only, not a window, since
+    that is the one sample an unconverged estimator would specifically produce before
+    locking onto the real pose -- a dataset with no such recorder/estimator warm-up quirk
+    has no reason for this many episodes to independently jump on step 0 by coincidence.
+    Skipped below 5 qualifying episodes, the same floor used by the other dataset-wide
+    baselines.
+    """
+    qualifying = [s for s in step_arrays if len(s) > 0]
+    if len(qualifying) < 5:
+        return False
+    limit = spike_factor * step_p99
+    hits = sum(1 for s in qualifying if np.any(np.abs(s[0]) > limit))
+    return hits / len(qualifying) >= min_frac
+
+
 def _shared_value_prefix_for_group(
     actions: list[np.ndarray],
     scale: np.ndarray,
@@ -1944,6 +2003,8 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
         )
     if ctx.start_transient_dims is not None and ctx.start_transient_dims.any():
         _suppress_start_transient(big, ctx.start_transient_dims, cfg.start_transient_window_frames)
+    if ctx.start_frame_glitch:
+        big[0, :] = False
     task_prefix_frames = ctx.shared_prefix_frames.get(ep.task)
     if task_prefix_frames is not None:
         _suppress_shared_value_prefix(big, task_prefix_frames)
