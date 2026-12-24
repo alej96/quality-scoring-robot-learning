@@ -9,6 +9,53 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_smoothness` flagging a Unitree G1's plainly-numbered `hand_cmd` dexterous-
+      hand command as an abrupt action jump.** Found by scanning real Hub datasets beyond the
+      existing validation set (`list_datasets(filter="LeRobot", search="g1")` plus a scan of
+      `humanoid`/`bimanual`/`dex`/`wbt`/`whole_body` across LeRobot datasets, scoring ~20 with
+      `demoqc score --max-episodes 15`): `unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher`
+      (a Unitree G1 with an Inspire dexterous hand) carried a `smoothness` "abrupt action
+      jump(s)" flag on every one of its first 15 episodes (mean score 83.5), with up to 17
+      jumps in a single episode. Direct inspection of the flagged dim/frame found most of
+      them on a structured `hand_cmd` action sub-feature numbered plainly
+      (`hand_cmd.hand_cmd_0`..`hand_cmd_11`, 12 dims for a 2-hand, 6-actuator-per-hand grip),
+      with no "finger"/"fig6d"/per-finger-name word anywhere in the name -- `gripper_dims`
+      matched none of the existing keywords (`gripper`/`trigger`/`squeeze`/`hand_joint`/
+      `finger`/`fig6d`/`hand_thumb`/etc.), so these dims stayed in spike/jump detection like
+      an ordinary continuous joint, even though each sits mostly still and snaps through its
+      own range in 1-2 frames during a deliberate grasp, exactly the already-handled
+      dexterous-hand pattern under a fourth naming convention. Fixed by adding `hand_cmd` to
+      `_GRIPPER_NAME_KEYWORDS`. New
+      `tests/test_checks.py::test_gripper_dims_matches_hand_cmd_names` and
+      `::test_smoothness_ignores_hand_cmd_snap` (a synthetic `hand_cmd.hand_cmd_3` dim with
+      the same steady-setpoint-then-snap shape as the other dexterous-hand tests) fail
+      without this change and pass with it, still catching a genuine, unrelated jump on a
+      normal joint dim. Validated on the real dataset: `demoqc score
+      unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher` (full 300 episodes) went
+      from mean 80.5 (`smoothness` x302, 1 episode below 70) to mean 95.9 (`smoothness` x164,
+      plus 3 new, genuine `gripper_chatter` flags now that these dims are recognized as a
+      gripper for that check too -- confirmed directly these are real rapid toggles, not an
+      artifact). The remaining 164 `smoothness` flags are on a separate, unnamed
+      `robot_q_desired` action sub-feature (36 dims, no per-joint names at all) and are not
+      understood well enough to fix with confidence this session -- left as a follow-up.
+      Also found and fixed the same defect, at smaller scale, on
+      `unitreerobotics/G1_WBT_Dex1_Put_Clothes_into_Washing_Machine` (a 2-dim `hand_cmd`
+      sub-feature, one dim per hand): this one resolved itself once scored at the dataset's
+      full 155 episodes rather than a 15-episode `--max-episodes` sample (the dim's own
+      `step_p99` baseline already includes the snap once the sample is large enough), but the
+      keyword fix makes `demoqc` correct at any sample size rather than by accident. Re-ran
+      the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`: byte-identical
+      scores and flags before/after on every one, confirming this is a no-op on a dataset
+      with no `hand_cmd`-named dim. `pytest -m network` passes.
+      Follow-up: investigate `unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher`'s
+      remaining `robot_q_desired` flags (a 36-dim, unnamed whole-body joint vector) -- several
+      episodes show the same dim jumping repeatedly across many frames each in a consistent
+      direction before reversing, which may be a sustained-motion-bridging gap rather than a
+      naming issue; needs more direct inspection of what physical joints those dim indices
+      correspond to before changing any behavior.
+
 - [x] **Fix `check_smoothness` flagging a single-frame, first-sample glitch at the start
       of nearly every episode as an "abrupt action jump," when it lands on a different
       action dim each time.** Found by scanning real Hub datasets beyond the existing
@@ -2917,6 +2964,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   flags -> 0) and `jccj/so100_block_in_cup`'s mean 95.2 -> 95.8 (2 flags -> 0);
   `docs/benchmarks.md` regenerated. The other three validation datasets are unchanged.
   `pytest -m network` passes. See "Next up" for detail.
+
+- 2026-12-24: Added `hand_cmd` to the gripper-dim name keywords, fixing `check_smoothness`
+  flagging a Unitree G1 Inspire-hand `hand_cmd.hand_cmd_N` dexterous-hand command as an
+  abrupt action jump. Validated on `unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher`
+  (full 300 episodes): mean 80.5 -> 95.9, `smoothness` x302 -> x164. Full existing validation
+  set unchanged. See "Next up" for detail.
 
 ## Needs the owner
 
