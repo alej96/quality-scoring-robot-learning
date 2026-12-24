@@ -630,6 +630,7 @@ _GRIPPER_NAME_KEYWORDS = (
     "hand_pinky",
     "finger",
     "fig6d",
+    "hand_cmd",
 )
 # "trigger"/"squeeze" cover VR-controller teleop naming (e.g. a Quest-style controller's
 # index-trigger/grip-squeeze axis driving a humanoid hand's open/close), the same
@@ -657,6 +658,22 @@ _GRIPPER_NAME_KEYWORDS = (
 # are too generic to search for safely on their own) catches all six of its members without
 # risking an unrelated dim that happens to be named "index" or "middle" for some other
 # reason.
+# "hand_cmd" covers a fourth Unitree G1 naming convention that doesn't even use a per-finger
+# word: a structured sub-feature literally named "hand_cmd" with its dims numbered plainly
+# ("hand_cmd_0".."hand_cmd_11", flattened to "hand_cmd.hand_cmd_0" etc.), so none of
+# "finger"/"fig6d"/the five "hand_<finger>" keywords above ever matches. Found on two real
+# Hub datasets: unitreerobotics/G1_WBT_Dex1_Put_Clothes_into_Washing_Machine (a 2-dim
+# "hand_cmd.hand_cmd_0"/"hand_cmd_1" open/close command, one per hand) and
+# unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher (a 12-dim "hand_cmd.hand_cmd_0"
+# .."hand_cmd_11" per-finger command for its Inspire dexterous hand). On the latter, three of
+# those 12 dims ("hand_cmd_0"/"hand_cmd_3"/"hand_cmd_4") alone caused every one of its first
+# 15 episodes to carry a spurious "abrupt action jump(s)" flag (confirmed by inspecting the
+# flagged dim/frame directly: mean score 83.5, 4 episodes wrongly at 80-90 purely from these
+# dims); excluding them raises the mean to 88.8 with 4 of those 15 episodes now clean
+# (remaining flags on other, unnamed "robot_q_desired" dims are a separate, not-yet-
+# understood issue on this dataset, left for a follow-up). Each hand_cmd dim sits mostly
+# still with occasional fast, large-range finger motion during a grasp, same as every other
+# gripper/dexterous-hand pattern above.
 
 
 def _fold_name_separators(name: str) -> str:
