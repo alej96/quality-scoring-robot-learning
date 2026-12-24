@@ -2210,6 +2210,50 @@ def test_smoothness_ignores_fig6d_hand_pose_snap():
     assert "smoothness" in _checks(jump_result)
 
 
+def test_gripper_dims_matches_hand_cmd_names():
+    # Found on unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher (a Unitree G1
+    # with an Inspire dexterous hand): its grasp-actuation action dims are a structured
+    # "hand_cmd" sub-feature numbered plainly, "hand_cmd.hand_cmd_0".."hand_cmd_11", with
+    # no "finger"/"fig6d"/"hand_<fingername>" word in the name at all, so none of the
+    # existing keywords match.
+    ds = _gripper_snap_dataset()
+    ds.action_names = [
+        "joint_0",
+        "joint_1",
+        "joint_2",
+        "joint_3",
+        "hand_cmd.hand_cmd_4",
+        "hand_cmd.hand_cmd_11",
+    ]
+    ctx = DatasetContext.build(ds, Config())
+    assert ctx.gripper_dims == [4, 5]
+
+
+def test_smoothness_ignores_hand_cmd_snap():
+    # Same real dataset as above: 3 of its 12 "hand_cmd.hand_cmd_*" dims alone caused every
+    # one of its first 15 episodes to carry a spurious "abrupt action jump(s)" flag (mean
+    # score 83.5 -> 88.8 once excluded, 4 episodes going from flagged to clean), confirmed
+    # by inspecting the flagged dim/frame directly: each sits mostly still with occasional
+    # fast, large-range finger motion during a grasp, exactly the already-fixed dexterous-
+    # hand cases above, just under a fourth naming convention.
+    ds = _gripper_snap_dataset()
+    ds.action_names = ["joint_0", "joint_1", "joint_2", "joint_3", "joint_4", "hand_cmd.hand_cmd_3"]
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(36):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    snap_result = results[36]
+    assert snap_result.metrics["jumps"] == 0
+    assert "smoothness" not in _checks(snap_result), snap_result.flags
+
+    # a genuine, unrelated jump on a normal joint dim must still be caught
+    jump_result = results[37]
+    assert jump_result.metrics["jumps"] == 1
+    assert "smoothness" in _checks(jump_result)
+
+
 def test_gripper_dims_matches_camelcase_hand_finger_names():
     # Found on n1robotics/G1_Brainco_StackCups_Dataset (a Unitree G1 with a BrainCo
     # dexterous hand): its grasp-actuation action dims are named "kLeftHandThumb",
