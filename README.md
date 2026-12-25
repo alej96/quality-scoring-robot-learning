@@ -212,6 +212,23 @@ inert dims (an always-constant dim adds nothing to keep around), but names them 
 unused placeholders (`N dim(s) never vary and were dropped as unused placeholders`) rather
 than duplicates, so the warning matches what's actually wrong (or not wrong) with the data.
 
+A real dataset can have a literal `action`/`observation.state` feature whose own `names`
+are present but unusable (e.g. a bare per-dim index like `[0, 1, ..., 17]`, read the same
+as no `names` at all) while *also* declaring named structured sub-features
+(`action.gripper_r`, `action.base`, ...) that it was itself assembled from. `demoqc`
+recovers real per-dim names for the literal column from those sub-features, walking them in
+`meta/info.json`'s own declared order and accepting one only once its own data is
+byte-for-byte equal to the next slice of the literal column -- so a sub-feature that isn't
+actually part of the literal data at all (e.g. a redundant forward-kinematics-derived pose
+declared alongside the real joint command) is skipped rather than misaligning everything
+after it, and nothing is ever guessed from name alone. Found on a real Hub dataset
+(`lookas/astra_grab_floor_toys_base_cmd_pos`): with no usable name anywhere, its one real
+gripper dim (`gripper_r`, named only by position before this fix) stayed in `smoothness`
+spike/jump detection like an ordinary joint, since gripper exclusion is name-based; 48/50
+episodes carried a spurious "abrupt action jump(s)" flag from its own ordinary, if coarsely
+time-sampled, open/close motion (mean score 80.2 -> 90.8 once named and excluded like any
+other recognized gripper).
+
 ## A placeholder `action`/`observation.state` feature
 
 Some real datasets (e.g. an egocentric hand-tracking recording) declare a real

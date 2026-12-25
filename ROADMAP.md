@@ -9,6 +9,54 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Recover per-dim names for a literal `action`/`observation.state` feature from its own
+      structured sub-features, when its own declared `names` are unusable.** Found scanning
+      real Hub datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
+      search="mobile"/"base"/...)`, scoring ~10 with `demoqc score --max-episodes 15`):
+      `lookas/astra_grab_floor_toys_base_cmd_pos` carried a `smoothness` "abrupt action
+      jump(s)" flag on 14/15 episodes (mean score 79.7). Direct inspection found its literal
+      `action` feature's own `names` are a bare per-dim index (`[0, 1, ..., 17]`) --
+      `_flatten_feature_names` already treats that the same as no `names` at all, so
+      `ds.action_names` came out `None` and every name-based check (`gripper_dims`, ...) saw
+      an unnamed dim. The dim actually responsible (confirmed directly: its raw values sit
+      in `[0, 0.055]`, a classic parallel-gripper width in meters, held constant ~98% of
+      frames then ramping smoothly through its own range) is `action.gripper_r`, one of six
+      named structured sub-features (`action.arm_l`, `action.gripper_l`, `action.arm_r`,
+      `action.gripper_r`, `action.base`, `action.head`) the same `meta/info.json` declares
+      and that, concatenated in its own order, reproduce the literal column's data exactly
+      (confirmed byte-for-byte) -- the loader only ever looks at structured sub-features when
+      the literal feature is *missing* (`_structured_subfeatures` was called from the `else`
+      branch of `if col not in features`), so a dataset with an unusably-named literal
+      feature and real structured names side by side got neither. With no usable name
+      anywhere, `gripper_r` stayed in `smoothness` spike/jump detection like an ordinary
+      joint, since gripper exclusion is name-based; its own coarse (~2% of frames change at
+      all) but otherwise ordinary open/close ramp produced a tiny `step_p99` baseline,
+      making every real step through it look "abrupt" by comparison. Fixed by collecting a
+      literal column's own structured sub-feature keys whenever its declared `names` turn
+      out unusable, and (once the data is loaded) a new `_match_structured_subfeatures_to_
+      literal` that walks them in declared order, consuming one only once its own data is
+      byte-for-byte equal to the *next* slice of the literal column -- needed because this
+      dataset's structured sub-features total more width (32, with two redundant
+      forward-kinematics-derived `action.eef_l`/`action.eef_r` pose groups sandwiched between
+      `action.base` and `action.head`) than the literal column itself (18): the two extra
+      groups are skipped rather than breaking a straight concatenation. New
+      `tests/test_dataset.py::test_structured_subfeatures_recover_names_for_an_unnamed_
+      literal_action_state` (literal action/state with bare-index names, plus
+      part_a/part_b structured sub-features and a decoy `extra_pose` sandwiched between them
+      that must be skipped) fails without this change (`ds.action_names` comes out `None`)
+      and passes with it. Validated on the real dataset: `demoqc score
+      lookas/astra_grab_floor_toys_base_cmd_pos` (full 50 episodes) went from mean 80.2
+      (`smoothness` x50) to mean 90.8 (`smoothness` x48, the remainder now genuine small
+      single-frame jumps on arm joint dims -- confirmed directly these are real, unrelated
+      flags, not gripper). Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) at
+      `--max-episodes 20`: byte-identical scores and flags before/after on every one,
+      confirming this is a no-op whenever a dataset's literal feature already has usable
+      names (the common case). `pytest -m network` passes.
+      Follow-up: none known -- every other real dataset scanned this session either had a
+      literal feature with real names already, or (correctly) no literal feature at all.
+
 - [x] **Fix `check_smoothness` flagging a Unitree G1's plainly-numbered `hand_cmd` dexterous-
       hand command as an abrupt action jump.** Found by scanning real Hub datasets beyond the
       existing validation set (`list_datasets(filter="LeRobot", search="g1")` plus a scan of
@@ -4099,3 +4147,9 @@ Work top-down through **Next up**. Each item should ship in one focused session
   validation set and six prior real smoothness/gripper_chatter validation datasets.
   `pytest -m network` passes. See "Next up" for detail and a follow-up found on
   `unitreerobotics/G1_Dex1_Insert_Electronic_Components`.
+- 2026-12-25: Recover per-dim names for a literal `action`/`observation.state` feature from
+  its own structured sub-features when its own declared `names` are unusable (e.g. a bare
+  per-dim index). Fixes `check_smoothness` flagging `lookas/astra_grab_floor_toys_base_cmd_
+  pos`'s nameless gripper dim (found only by its structured sub-feature key, `gripper_r`) as
+  an abrupt action jump. Validated on the real dataset (full 50 episodes): mean 80.2 -> 90.8,
+  `smoothness` x50 -> x48. Full existing validation set unchanged. See "Next up" for detail.
