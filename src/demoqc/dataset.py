@@ -181,6 +181,48 @@ def _concat_structured_columns(
     return list(np.concatenate(parts, axis=1)), used
 
 
+def _match_structured_subfeatures_to_literal(
+    frames: pd.DataFrame, features: dict, subkeys: list[str], literal_matrix: np.ndarray
+) -> list[str] | None:
+    """Recover per-dim names for ``literal_matrix`` (an already-loaded literal ``action``/
+    ``observation.state`` column whose own declared ``names`` are unusable) from the
+    dataset's named structured sub-features, when those sub-features' data actually
+    reproduces it.
+
+    Walks ``subkeys`` in ``meta/info.json``'s own declared order, consuming one only once
+    its own data is byte-for-byte equal to the *next* slice of the literal matrix's
+    columns -- a real Hub dataset (``lookas/astra_grab_floor_toys_base_cmd_pos``) declares
+    structured sub-features (``action.arm_l``, ``action.gripper_l``, ..., ``action.head``)
+    whose combined width (32) exceeds the literal column's own width (18): two of them
+    (``action.eef_l``/``action.eef_r``, a forward-kinematics-derived end-effector pose, 14
+    dims) are a separate, redundant representation never folded into the literal column at
+    all, interleaved between the sub-features that *are* (``action.base`` and
+    ``action.head``) in declared order. Concatenating every sub-feature unconditionally
+    (as ``_concat_structured_columns`` does for a dataset with no literal column) would
+    produce the wrong width here and match nothing; skipping a sub-feature whose data
+    doesn't fit at the current position, rather than giving up outright, still finds the
+    real 18-dim composition. Returns ``None`` (nothing is guessed) unless every column of
+    ``literal_matrix`` ends up accounted for.
+    """
+    pos = 0
+    width = literal_matrix.shape[1]
+    names: list[str] = []
+    for key in subkeys:
+        if pos >= width:
+            break
+        arr = _stack_structured_subfeature(frames, key)
+        if arr is None or pos + arr.shape[1] > width:
+            continue
+        if not np.array_equal(arr, literal_matrix[:, pos : pos + arr.shape[1]]):
+            continue
+        sub_names = _structured_subfeature_names(features, [key])
+        if sub_names is None:
+            continue
+        names.extend(sub_names)
+        pos += arr.shape[1]
+    return names if pos == width else None
+
+
 def _dedupe_duplicate_columns(
     matrix: np.ndarray, names: list[str]
 ) -> tuple[np.ndarray, list[str], list[tuple[str, str]], list[tuple[str, str]]]:
@@ -355,6 +397,22 @@ def load_dataset(
     features = info.get("features", {})
     structured_subkeys: dict[str, list[str]] = {}
     literal_names: dict[str, list[str] | None] = {}
+    # A real Hub dataset (lookas/astra_grab_floor_toys_base_cmd_pos) declares a literal
+    # `action`/`observation.state` feature whose own `names` are a bare per-dim index
+    # (`[0, 1, ..., 17]`, which `_flatten_feature_names` already treats as unusable, same
+    # as no `names` at all) -- but *also* declares the exact same data split across named
+    # structured sub-features (`action.arm_l`, `action.gripper_l`, `action.gripper_r`, ...,
+    # the robot's own per-limb command groups), concatenated in meta/info.json's own
+    # feature order into precisely the literal column's data (confirmed byte-for-byte on
+    # this dataset). With no usable name anywhere, every name-based check (`gripper_dims`,
+    # `_match_sync_dims`, ...) saw an unnamed dim, so `gripper_r` -- the one dim that
+    # actually opens/closes -- stayed in spike/jump detection like an ordinary joint: 14/15
+    # episodes of `lookas/astra_grab_floor_toys_base_cmd_pos` carried a spurious `smoothness`
+    # "abrupt action jump(s)" flag (mean score 79.7) from its own ordinary, if coarsely
+    # time-sampled, open/close motion. Collected here so a later step (once the data is
+    # read) can recover real names for the literal column, but only once that structured
+    # concatenation is confirmed to actually match it -- never guessed from name alone.
+    name_fallback_subkeys: dict[str, list[str]] = {}
     for col in ("action", "observation.state"):
         if col not in features:
             subkeys = _structured_subfeatures(features, col)
@@ -362,7 +420,14 @@ def load_dataset(
                 structured_subkeys[col] = subkeys
         else:
             literal_names[col] = _flatten_feature_names(features[col].get("names"))
+            if not literal_names[col]:
+                subkeys = _structured_subfeatures(features, col)
+                if subkeys:
+                    name_fallback_subkeys[col] = subkeys
     extra_columns = [k for subkeys in structured_subkeys.values() for k in subkeys]
+    extra_columns += [
+        k for subkeys in name_fallback_subkeys.values() for k in subkeys if k not in extra_columns
+    ]
 
     frames, stale_episode_index_files = _read_frames(path, want, info, extra_columns)
     tasks = _read_tasks(path)
@@ -419,6 +484,27 @@ def load_dataset(
         if not dim_warnings:
             continue
         warnings.extend(dim_warnings)
+        frames[col] = list(matrix)
+        literal_names[col] = deduped_names
+
+    for col, subkeys in name_fallback_subkeys.items():
+        if col not in frames.columns:
+            continue
+        literal_matrix = _stack(frames, col)
+        if literal_matrix is None:
+            continue
+        names = _match_structured_subfeatures_to_literal(frames, features, subkeys, literal_matrix)
+        if names is None:
+            # the structured sub-features don't actually reproduce this literal column
+            # (different order, scaling, or genuinely unrelated data) -- leave it unnamed
+            # rather than guess.
+            continue
+        matrix, deduped_names, duplicates, placeholders = _dedupe_duplicate_columns(
+            literal_matrix, names
+        )
+        warnings.extend(
+            _dedupe_warnings(col, "structured sub-feature dim(s)", duplicates, placeholders)
+        )
         frames[col] = list(matrix)
         literal_names[col] = deduped_names
 
