@@ -149,6 +149,7 @@ def write_dataset(
     second_camera: bool = False,
     stale_v2x_episode_index: dict[int, int] | None = None,
     truncated_names: bool = False,
+    unnamed_literal_with_structured_fallback: bool = False,
 ) -> Path:
     """``data_files`` > 1 spreads the episodes over that many v3.0 data files.
 
@@ -210,6 +211,19 @@ def write_dataset(
     short), matching a real dataset (``Voxel51/tavis-head-gr1t2-800ep``) whose
     ``meta/info.json`` declares ``action`` shape ``[19]`` with ``names: ["env", "actions"]``
     and ``observation.state`` shape ``[44]`` with ``names: ["height", "width", "channels"]``.
+    ``unnamed_literal_with_structured_fallback`` writes the usual literal ``action``/
+    ``observation.state`` columns but with unusable ``names`` (a bare per-dim index, like
+    ``truncated_names``' real dataset but shaped ``[0, 1, ..., N-1]`` instead), while *also*
+    declaring named structured sub-features (``action.part_a``/``action.part_b``, same split
+    as ``structured_action_state``) that reproduce the literal data exactly, plus one more,
+    ``action.extra_pose``, interleaved between them with unrelated data no slice of the
+    literal column matches -- matching a real Hub dataset
+    (``lookas/astra_grab_floor_toys_base_cmd_pos``) whose literal ``action`` feature's own
+    ``names`` are ``[0, 1, ..., 17]`` (unusable) while its structured sub-features
+    (``action.arm_l``, ``action.gripper_r``, ...) carry the real per-limb names and, in
+    total, a wider declared order than the literal column because two of them
+    (``action.eef_l``/``action.eef_r``, a redundant forward-kinematics pose) were never
+    folded into it at all.
     """
     (root / "meta").mkdir(parents=True)
     (root / "data" / "chunk-000").mkdir(parents=True)
@@ -243,6 +257,19 @@ def write_dataset(
         if not omit_action_state and not structured_action_state:
             frame_cols["action"] = list(action.astype(np.float32))
             frame_cols["observation.state"] = list(state.astype(np.float32))
+            if unnamed_literal_with_structured_fallback:
+                frame_cols["action.part_a"] = list(action[:, :boundary].astype(np.float32))
+                extra_rng = np.random.default_rng(999 + ep)
+                frame_cols["action.extra_pose"] = list(
+                    extra_rng.uniform(-1.0, 1.0, (n, boundary)).astype(np.float32)
+                )
+                frame_cols["action.part_b"] = list(action[:, boundary:].astype(np.float32))
+                frame_cols["observation.state.part_a"] = list(
+                    state[:, :boundary].astype(np.float32)
+                )
+                frame_cols["observation.state.part_b"] = list(
+                    state[:, boundary:].astype(np.float32)
+                )
         elif structured_action_state:
             frame_cols["action.part_a"] = list(action[:, :boundary].astype(np.float32))
             frame_cols["action.part_b"] = list(action[:, boundary:].astype(np.float32))
@@ -327,6 +354,9 @@ def write_dataset(
     elif truncated_names:
         action_names_out = action_names[:2]
         state_names_out = state_names[:2]
+    elif unnamed_literal_with_structured_fallback:
+        action_names_out = list(range(len(action_names)))
+        state_names_out = list(range(len(state_names)))
     else:
         action_names_out = action_names
         state_names_out = state_names
@@ -360,6 +390,32 @@ def write_dataset(
             "shape": [len(state_names)],
             "names": state_names_out,
         }
+        if unnamed_literal_with_structured_fallback:
+            info["features"]["action.part_a"] = {
+                "dtype": "float32",
+                "shape": [boundary],
+                "names": action_names[:boundary],
+            }
+            info["features"]["action.extra_pose"] = {
+                "dtype": "float32",
+                "shape": [boundary],
+                "names": [f"extra_pose_{i}" for i in range(boundary)],
+            }
+            info["features"]["action.part_b"] = {
+                "dtype": "float32",
+                "shape": [len(action_names) - boundary],
+                "names": action_names[boundary:],
+            }
+            info["features"]["observation.state.part_a"] = {
+                "dtype": "float32",
+                "shape": [boundary],
+                "names": state_names[:boundary],
+            }
+            info["features"]["observation.state.part_b"] = {
+                "dtype": "float32",
+                "shape": [len(state_names) - boundary],
+                "names": state_names[boundary:],
+            }
     elif structured_action_state:
         info["features"]["action.part_a"] = {
             "dtype": "float32",
@@ -473,6 +529,7 @@ def make_dataset(tmp_path):
         second_camera: bool = False,
         stale_v2x_episode_index: dict[int, int] | None = None,
         truncated_names: bool = False,
+        unnamed_literal_with_structured_fallback: bool = False,
     ) -> Path:
         return write_dataset(
             tmp_path / f"ds-{version}",
@@ -492,6 +549,7 @@ def make_dataset(tmp_path):
             second_camera,
             stale_v2x_episode_index,
             truncated_names,
+            unnamed_literal_with_structured_fallback,
         )
 
     return _make

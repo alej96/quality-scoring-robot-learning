@@ -225,6 +225,40 @@ def test_duplicate_structured_subfeature_dims_are_dropped_with_a_warning(make_da
     ]
 
 
+def test_structured_subfeatures_recover_names_for_an_unnamed_literal_action_state(make_dataset):
+    # Found scoring a real Hub dataset (lookas/astra_grab_floor_toys_base_cmd_pos): its
+    # meta/info.json declares a literal action/observation.state feature (the one actually
+    # read) whose own "names" are a bare per-dim index ([0, 1, ..., 17]) -- unusable, same
+    # as no names at all -- while *also* declaring named structured sub-features
+    # (action.arm_l, action.gripper_l, action.arm_r, action.gripper_r, action.base,
+    # action.head) that, concatenated in meta/info.json's own order, reproduce the literal
+    # column's data exactly. With no usable name anywhere, every name-based check
+    # (gripper_dims, ...) saw an unnamed dim, so the one dim that actually opens/closes
+    # (gripper_r) stayed in spike/jump detection like an ordinary joint: 14/15 episodes
+    # carried a spurious smoothness "abrupt action jump(s)" flag from its own ordinary,
+    # coarsely time-sampled open/close motion (mean score 79.7 -> 86.3 once named and
+    # excluded like any other recognized gripper). The real dataset's structured
+    # sub-features also declare two more (action.eef_l/action.eef_r, a forward-kinematics-
+    # derived pose) sandwiched in between that are *not* part of the literal column at all
+    # -- demoqc must skip those rather than give up, since every other sub-feature still
+    # reproduces the literal data exactly once they're skipped.
+    specs = clean_specs(3)
+    ds = load_dataset(make_dataset(specs, unnamed_literal_with_structured_fallback=True))
+
+    want_names = [f"part_a.{n}" for n in FEATURE_NAMES[:3]] + [
+        f"part_b.{n}" for n in FEATURE_NAMES[3:]
+    ]
+    assert ds.action_names == want_names  # "extra_pose" is skipped, not folded in
+    assert ds.state_names == want_names
+    for ep, spec in zip(ds.episodes, specs, strict=True):
+        _, orig_action, orig_state = make_episode(spec)
+        want_action = orig_action.astype(np.float32).astype(np.float64)
+        want_state = orig_state.astype(np.float32).astype(np.float64)
+        np.testing.assert_allclose(ep.action, want_action)
+        np.testing.assert_allclose(ep.state, want_state)
+    assert ds.warnings == []
+
+
 def test_duplicate_literal_dim_is_dropped_with_a_warning(make_dataset):
     # Found scoring a real Hub dataset (RoboCOIN/Galbot_G1_load_floor_trash_3, a wheeled-base
     # humanoid): unlike the structured-sub-feature case above, this dataset has a literal,
