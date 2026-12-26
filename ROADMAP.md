@@ -9,6 +9,48 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix the loader crashing (and silently inflating frame counts) on a stray
+      non-LeRobot `.parquet` file sitting under `data/`.** Found scanning real Hub datasets
+      beyond the existing validation set (`list_datasets(filter="LeRobot", search="koch")`,
+      scoring ~15 with `demoqc score`): `jackvial/koch_test` (declared `total_episodes: 2`,
+      `total_frames: 1192` in `meta/info.json`) crashed `demoqc score` outright with
+      `ValueError: cannot convert float NaN to integer`. Direct inspection of the repo's
+      file list found a stray `data/train-00000-of-00001.parquet` at the repo root --
+      alongside the real `data/chunk-000/episode_000000.parquet`/`episode_000001.parquet`
+      -- left behind by an older upload/export, with its own unrelated schema: an
+      `episode_index=2` never declared anywhere in `meta/episodes.jsonl`, and an all-NaN
+      `task_index` column. `_read_frames` globbed every `*.parquet` under `data/` with no
+      filtering (`(root / "data").rglob("*.parquet")`), so this file's 297 rows were
+      concatenated in as if they were real episode data: confirmed by instrumenting the
+      loader directly, episodes 0 and 1 came out with 885/890 rows each instead of the
+      declared 596 (the stray file also carried duplicate rows for episode_index 0/1), and
+      the phantom episode 2 crashed the per-episode task-index fallback once grouped,
+      since `tasks.get(int(nan))` raises before the dict lookup even runs. Fixed by adding
+      `_data_filename_pattern`, which derives a regex from `meta/info.json`'s own
+      `data_path` template (e.g. `data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet`
+      -> files named `file-<digits>.parquet`) and filters the globbed file list down to
+      only files matching it -- falling back to the old, unfiltered behavior if `data_path`
+      is missing or if *no* file matches (an unrecognised layout), so this never drops real
+      data it can't positively identify. Skipped files are named in a new warning rather
+      than silently dropped. New
+      `tests/test_dataset.py::test_stray_data_file_is_skipped_not_loaded_as_an_episode`
+      (a new `stray_data_file` flag on `tests/conftest.py`'s `write_dataset` writes a
+      phantom-episode parquet file directly under `data/`, matching the real dataset's
+      shape) fails without this change (`ValueError: cannot convert float NaN to integer`,
+      confirmed via `git stash` on just `src/demoqc/dataset.py`) and passes with it,
+      asserting the real two episodes load intact and a warning names the skipped file.
+      Validated on the real dataset: `demoqc score jackvial/koch_test` now loads 2
+      episodes, 1192 frames (matching `meta/info.json` exactly, previously crashed) with a
+      warning naming `train-00000-of-00001.parquet` as skipped, mean score 92.9. Re-ran the
+      full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`: byte-identical
+      scores and flags before/after this change on every one (confirmed via `git stash` on
+      just `src/demoqc/dataset.py`), since every file in each of their `data/` directories
+      already matches its own `data_path` convention. `pytest -m network` passes.
+      Follow-up: none known -- every other real dataset scanned this session had a clean
+      `data/` directory.
+
 - [x] **Recover per-dim names for a literal `action`/`observation.state` feature from its own
       structured sub-features, when its own declared `names` are unusable.** Found scanning
       real Hub datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
@@ -4153,3 +4195,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   pos`'s nameless gripper dim (found only by its structured sub-feature key, `gripper_r`) as
   an abrupt action jump. Validated on the real dataset (full 50 episodes): mean 80.2 -> 90.8,
   `smoothness` x50 -> x48. Full existing validation set unchanged. See "Next up" for detail.
+- 2026-12-26: Fixed the loader crashing on a stray non-LeRobot `.parquet` file under `data/`
+  (`_read_frames` globbed every `*.parquet` file there with no filtering). Found on a real
+  Hub dataset (`jackvial/koch_test`): a stray `data/train-00000-of-00001.parquet` left over
+  from an older upload inflated frame counts and crashed `demoqc score` with `ValueError:
+  cannot convert float NaN to integer` on its phantom episode's unpopulated `task_index`.
+  Now filters files against `meta/info.json`'s own `data_path` naming convention and warns
+  about anything skipped. Validated on the real dataset (now loads 2 episodes/1192 frames,
+  matching `meta/info.json` exactly) and the full existing validation set (byte-identical).
+  `pytest -m network` passes. See "Next up" for detail.
