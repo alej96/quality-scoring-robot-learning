@@ -429,7 +429,9 @@ def load_dataset(
         k for subkeys in name_fallback_subkeys.values() for k in subkeys if k not in extra_columns
     ]
 
-    frames, stale_episode_index_files = _read_frames(path, want, info, extra_columns)
+    frames, stale_episode_index_files, skipped_data_files = _read_frames(
+        path, want, info, extra_columns
+    )
     tasks = _read_tasks(path)
 
     warnings: list[str] = []
@@ -514,6 +516,12 @@ def load_dataset(
             f"that disagreed with their own filename (likely stale metadata left behind by "
             f"a deleted/renumbered episode); the filename was used instead: "
             f"{stale_episode_index_files}"
+        )
+    if skipped_data_files:
+        warnings.append(
+            f"{len(skipped_data_files)} file(s) under data/ don't match this dataset's own "
+            f"data_path naming convention and were skipped (likely a stray file left behind "
+            f"by a different upload or export, not real episode data): {skipped_data_files}"
         )
     if duplicate_episodes:
         # The dataset's own metadata assigns this episode_index to more than one recording
@@ -705,14 +713,49 @@ def _download(
 
 
 _V2X_EPISODE_FILENAME = re.compile(r"episode_(\d+)\.parquet$")
+_DATA_PATH_PLACEHOLDER = re.compile(r"\{[a-zA-Z_]+(?::[^}]*)?\}")
+
+
+def _data_filename_pattern(info: dict) -> re.Pattern | None:
+    """Regex matching just the basename of a genuine data file, derived from
+    ``info["data_path"]``'s own template (e.g. ``data/chunk-{chunk_index:03d}/
+    file-{file_index:03d}.parquet`` -> files named ``file-<digits>.parquet``).
+
+    A real dataset's ``data/`` directory can hold more than the LeRobot-format data files
+    it declares -- e.g. a stray ``data/train-00000-of-00001.parquet`` left behind by an
+    older upload or by the Hub's own dataset-viewer/export tooling, sitting alongside the
+    real ``data/chunk-000/episode_*.parquet`` files. Blindly globbing every ``*.parquet``
+    under ``data/`` (the old behaviour) reads that file's own, unrelated rows as if they
+    were real episode data: its ``episode_index``/``task_index`` values are whatever the
+    stray file happens to carry, not a real recording at all -- found on a real Hub dataset
+    (``jackvial/koch_test``, a 2-episode/596-frame-each koch-arm dataset): the stray
+    ``data/train-00000-of-00001.parquet`` added 297 bogus frames under a phantom
+    ``episode_index=2`` (never declared in ``meta/episodes.jsonl``) with an all-NaN
+    ``task_index`` column, crashing the loader outright (``int(nan)``) once grouped by
+    episode. Returns ``None`` if ``data_path`` is missing (an unrecognised/old metadata
+    shape), so the caller falls back to the old, unfiltered behaviour rather than guessing.
+    """
+    template = info.get("data_path")
+    if not template:
+        return None
+    basename = str(template).rsplit("/", 1)[-1]
+    parts = [re.escape(p) for p in _DATA_PATH_PLACEHOLDER.split(basename)]
+    return re.compile("^" + r"\d+".join(parts) + "$")
 
 
 def _read_frames(
     root: Path, want: frozenset[int] | None, info: dict, extra_columns: list[str] = ()
-) -> tuple[pd.DataFrame, list[int]]:
+) -> tuple[pd.DataFrame, list[int], list[str]]:
     files = sorted((root / "data").rglob("*.parquet"))
     if not files:
         raise FileNotFoundError(f"no parquet files under {root / 'data'}")
+    skipped_files: list[str] = []
+    pattern = _data_filename_pattern(info)
+    if pattern is not None:
+        matched = [f for f in files if pattern.match(f.name)]
+        if matched:
+            skipped_files = sorted(f.name for f in files if f not in matched)
+            files = matched
     if want is not None:
         names = _needed_data_filenames(root, info, want)
         if names is not None:
@@ -763,7 +806,7 @@ def _read_frames(
             raise ValueError(f"dataset frames are missing the '{required}' column")
     if want is not None:
         df = df[df["episode_index"].isin(want)]
-    return df, sorted(stale_episode_index_files)
+    return df, sorted(stale_episode_index_files), skipped_files
 
 
 def _stack(group: pd.DataFrame, column: str) -> np.ndarray | None:
