@@ -104,6 +104,30 @@ def test_stale_v2x_episode_index_uses_the_filename_instead(make_dataset):
     ]
 
 
+def test_stray_data_file_is_skipped_not_loaded_as_an_episode(make_dataset):
+    # Found scoring a real Hub dataset (jackvial/koch_test, a 2-episode/596-frame-each
+    # koch-arm dataset): its repo carries a stray data/train-00000-of-00001.parquet (left
+    # behind by an older upload/export) alongside the real data/chunk-000/episode_*.parquet
+    # files. The old code globbed every *.parquet under data/ with no filtering, so this
+    # file's own unrelated rows -- a phantom episode_index never declared in
+    # meta/episodes.jsonl, with an all-NaN task_index column -- were read as real episode
+    # data, crashing the loader outright with "ValueError: cannot convert float NaN to
+    # integer" once grouped by episode and the task-index fallback ran int() on it. Loading
+    # must succeed, keep exactly the real episodes (not the phantom one), and warn that a
+    # file was skipped.
+    specs = clean_specs(2)
+    ds = load_dataset(make_dataset(specs, "v2.1", stray_data_file=True))
+
+    assert [e.index for e in ds.episodes] == [0, 1]
+    for ep, spec in zip(ds.episodes, specs, strict=True):
+        assert ep.length == int(spec.seconds * FPS)
+    assert ds.warnings == [
+        "1 file(s) under data/ don't match this dataset's own data_path naming convention "
+        "and were skipped (likely a stray file left behind by a different upload or "
+        "export, not real episode data): ['train-00000-of-00001.parquet']"
+    ]
+
+
 def test_loads_dataset_with_mixed_dtype_across_data_files(make_dataset):
     # Found scoring a real Hub dataset (RoboCOIN/Agilex_Cobot_Magic_place_towel_flat):
     # scoring the whole dataset crashed with pyarrow.lib.ArrowTypeError ("Unable to merge:

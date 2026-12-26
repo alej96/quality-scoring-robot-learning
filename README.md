@@ -426,6 +426,24 @@ delimiter: line 4 column 5`, with no indication of which file -- or which datase
 from. `demoqc` catches this and prints `demoqc: <path>: invalid JSON (...)` (exit code 2)
 naming the exact file, instead of a bare parser error with nothing to go debug or report with.
 
+## A stray file under `data/` that isn't part of the dataset
+
+A real dataset's `data/` directory can hold more than the LeRobot-format data files it
+declares in `meta/info.json`'s `data_path` -- e.g. a stray `data/train-00000-of-00001.parquet`
+left behind by an older upload or by the Hub's own dataset-viewer/export tooling, sitting
+alongside the real `data/chunk-000/episode_*.parquet` files. Globbing every `.parquet` file
+under `data/` with no filtering reads that stray file's own, unrelated rows as if they were
+real episode data: its `episode_index`/`task_index` values are whatever it happens to carry,
+not a real recording at all. `demoqc` only reads files whose name matches `meta/info.json`'s
+own `data_path` naming convention and prints a warning naming any other `.parquet` file under
+`data/` that it skipped, instead of silently corrupting the loaded episode set with a stray
+file's data -- or, if that file's `task_index` is unpopulated (`NaN`), crashing outright.
+Found on a real Hub dataset (`jackvial/koch_test`, a 2-episode/596-frame-each koch-arm
+dataset): its stray `data/train-00000-of-00001.parquet` added 297 bogus frames under a
+phantom `episode_index=2` (never declared in `meta/episodes.jsonl`), with an all-NaN
+`task_index` column that crashed `demoqc score` with `ValueError: cannot convert float NaN to
+integer` before this fix.
+
 ## Development
 
 ```bash

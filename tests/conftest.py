@@ -150,6 +150,7 @@ def write_dataset(
     stale_v2x_episode_index: dict[int, int] | None = None,
     truncated_names: bool = False,
     unnamed_literal_with_structured_fallback: bool = False,
+    stray_data_file: bool = False,
 ) -> Path:
     """``data_files`` > 1 spreads the episodes over that many v3.0 data files.
 
@@ -224,6 +225,12 @@ def write_dataset(
     total, a wider declared order than the literal column because two of them
     (``action.eef_l``/``action.eef_r``, a redundant forward-kinematics pose) were never
     folded into it at all.
+    ``stray_data_file`` writes one extra ``.parquet`` file directly under ``data/`` (not in
+    a ``chunk-000`` subdirectory, so it never matches this dataset's own ``data_path``
+    naming convention) with a phantom episode (an ``episode_index`` beyond every real one,
+    and an all-NaN ``task_index`` column), matching a real dataset (``jackvial/koch_test``)
+    whose repo carries a stray ``data/train-00000-of-00001.parquet`` left behind by an
+    older upload/export alongside its real ``data/chunk-000/episode_*.parquet`` files.
     """
     (root / "meta").mkdir(parents=True)
     (root / "data" / "chunk-000").mkdir(parents=True)
@@ -503,6 +510,21 @@ def write_dataset(
         with (root / "meta" / "episodes_stats.jsonl").open("w") as fh:
             for ep, stats in enumerate(episode_stats):
                 fh.write(json.dumps({"episode_index": ep, "stats": stats}) + "\n")
+    if stray_data_file:
+        phantom_episode = len(specs)
+        n = 5
+        stray = pd.DataFrame(
+            {
+                "timestamp": np.arange(n, dtype=np.float32) / FPS,
+                "frame_index": np.arange(n),
+                "episode_index": phantom_episode,
+                "index": np.arange(n),
+                "task_index": np.full(n, np.nan),
+                "action": list(np.zeros((n, len(action_names)), dtype=np.float32)),
+                "observation.state": list(np.zeros((n, len(state_names)), dtype=np.float32)),
+            }
+        )
+        stray.to_parquet(root / "data" / "train-00000-of-00001.parquet")
     return root
 
 
@@ -530,6 +552,7 @@ def make_dataset(tmp_path):
         stale_v2x_episode_index: dict[int, int] | None = None,
         truncated_names: bool = False,
         unnamed_literal_with_structured_fallback: bool = False,
+        stray_data_file: bool = False,
     ) -> Path:
         return write_dataset(
             tmp_path / f"ds-{version}",
@@ -550,6 +573,7 @@ def make_dataset(tmp_path):
             stale_v2x_episode_index,
             truncated_names,
             unnamed_literal_with_structured_fallback,
+            stray_data_file,
         )
 
     return _make
