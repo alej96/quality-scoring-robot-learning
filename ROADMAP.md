@@ -9,6 +9,46 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `check_staleness` flagging nearly every moving frame as a "stale read" when
+      `observation.state` is a dataset-wide-constant placeholder.** Found scanning real
+      Hub datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
+      search="franka"/"ur5"/"xarm"/...)`, scoring ~20 with `demoqc score --max-episodes 15`):
+      `lerobot/cmu_franka_exploration_dataset` carried a `stale_state` flag on 89/199
+      episodes (several down to score 70.0), alongside a warning this tool already prints
+      ("observation.state never vary across any frame in this dataset ... an unpopulated
+      placeholder"). Direct inspection confirmed the cause: `_stale_mask`'s bit-for-bit
+      repeat test (`np.all(np.diff(state, axis=0) == 0, axis=1)`) trivially returns `True`
+      for *every* transition when `state` never varies anywhere in the dataset, so
+      `stale_frac` reduces to exactly the fraction of frames the action happens to be
+      moving -- nothing to do with a sensor actually holding a stale value. This is the
+      same "the data never carried this signal" case already handled for `check_idle`
+      (`DatasetContext.build` NaNs out a constant *action* column's scale, so `check_idle`'s
+      own fallback fires correctly and the warning explains why) -- just not yet guarded
+      for a constant *state* column, since `check_staleness` reads `state` bit-for-bit
+      instead of through a scale. Fixed by computing a new `DatasetContext.state_degenerate`
+      (mirrors the same dataset-wide "every value identical" test `dataset.py`'s warning
+      already runs, from the loaded episodes' concatenated `state` matrix) and returning
+      early from `check_staleness` when it's set. New
+      `tests/test_checks.py::test_stale_state_ignores_a_dataset_wide_degenerate_state`
+      (a new `degenerate_state` flag on `tests/conftest.py`'s `EpisodeSpec`/`make_episode`
+      makes `state` a fixed all-zero constant, independent of `action`, across every
+      episode) fails without this change (confirmed via `git stash` on just
+      `src/demoqc/checks.py`: 6/12 episodes carry a spurious `stale_state` flag, e.g.
+      "frozen on 88% of moving frames ... dataset baseline 46%") and passes with it.
+      Validated on the real dataset: `demoqc score lerobot/cmu_franka_exploration_dataset`
+      (full 199 episodes) went from mean 89.3 (`stale_state` x89) to mean 100.0 (0 flags,
+      the two shortest episodes' only remaining flag is an ordinary `idle` one). Re-ran the
+      full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`:
+      byte-identical scores and flags before/after this change on every one (confirmed via
+      `git stash` on just `src/demoqc/checks.py`), since none of their `observation.state`
+      columns are dataset-wide constant. `pytest -m network` passes.
+      Follow-up: none known -- every other real dataset scanned this session (20 beyond the
+      validation set, including several `unitreerobotics`/`Unitree_Z1_Dual` humanoids and
+      `ishika/realworld_franka`, which has no action/state feature at all) scored cleanly
+      with no crash and no other miscalibration found.
+
 - [x] **Fix the loader crashing (and silently inflating frame counts) on a stray
       non-LeRobot `.parquet` file sitting under `data/`.** Found scanning real Hub datasets
       beyond the existing validation set (`list_datasets(filter="LeRobot", search="koch")`,
@@ -4203,4 +4243,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   Now filters files against `meta/info.json`'s own `data_path` naming convention and warns
   about anything skipped. Validated on the real dataset (now loads 2 episodes/1192 frames,
   matching `meta/info.json` exactly) and the full existing validation set (byte-identical).
+  `pytest -m network` passes. See "Next up" for detail.
+- 2026-12-27: Fixed `check_staleness` flagging nearly every moving frame as a stale
+  sensor read when `observation.state` is a dataset-wide-constant placeholder (the
+  bit-for-bit repeat test trivially fires on every transition when the whole column
+  never varies, same as the already-handled constant-*action* case, just for the other
+  column). Found on `lerobot/cmu_franka_exploration_dataset`: mean 89.3 (`stale_state`
+  x89) -> 100.0 (0 flags) on the full 199 episodes. Full existing validation set
+  unchanged; scanned 20 other real datasets beyond it with no other issue found.
   `pytest -m network` passes. See "Next up" for detail.

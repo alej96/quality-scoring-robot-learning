@@ -242,6 +242,15 @@ prints a warning naming it (`action and observation.state never vary across any 
 this dataset; ...`) so a dataset-wide wall of `idle` flags isn't mistaken for a pile of
 unrelated recording failures.
 
+A real dataset can have this placeholder on `observation.state` alone, with `action`
+carrying real signal (e.g. `lerobot/cmu_franka_exploration_dataset`). `stale_state` looks
+for `observation.state` repeated bit-for-bit while `action` moves, and a `state` that never
+varies anywhere in the dataset trivially "repeats" on every single transition -- so instead
+of a handful of genuinely frozen frames, the flag fires on nearly every moving frame of
+nearly every episode. `demoqc score` excludes `stale_state` entirely once `observation.state`
+is this dataset-wide constant, the same way `idle` is already explained rather than
+misread as a per-episode defect.
+
 ## A camera that's never populated
 
 Some real datasets configure a camera (e.g. an IR stream alongside the main RGB cameras)
