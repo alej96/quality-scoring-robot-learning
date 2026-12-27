@@ -268,6 +268,11 @@ class DatasetContext:
     # some robots (e.g. a humanoid whose chassis/arm state publishes slower than the logging
     # fps) hold observation.state for a frame or two on every episode as a hardware artifact,
     # not a recorder bug -- see check_staleness.
+    state_degenerate: bool = False  # observation.state is bit-identical across every frame of
+    # every loaded episode (an unpopulated placeholder, e.g. shipped as all-zero) -- unlike a
+    # frozen *action* stream, which check_idle's own scale-based "no motion" fallback already
+    # handles, a state this way trivially "repeats" every single frame by construction, with
+    # zero relation to whether the robot's action was actually moving -- see check_staleness.
     sync_corr_baseline: float | None = None  # dataset's own median per-episode sync peak
     # correlation (None below 5 qualifying episodes); some action encodings (e.g. an absolute
     # target end-effector pose in a different frame/representation than observation.state, as
@@ -313,6 +318,11 @@ class DatasetContext:
         )
         actions = [e.action for e in ds.episodes if e.action is not None and len(e.action) > 1]
         tasks = [e.task for e in ds.episodes if e.action is not None and len(e.action) > 1]
+        states = [e.state for e in ds.episodes if e.state is not None and len(e.state) > 1]
+        state_degenerate = False
+        if states:
+            allS = np.concatenate(states)
+            state_degenerate = bool(np.isfinite(allS).all() and np.all(allS == allS[0]))
         if not actions:
             return cls(
                 fps=ds.fps,
@@ -324,6 +334,7 @@ class DatasetContext:
                 velocity_dims=velocity_dims,
                 sync_dims=sync_dims,
                 sync_corr_baseline=sync_corr_baseline,
+                state_degenerate=state_degenerate,
                 **video_ctx,
             )
         allA = np.concatenate(actions)
@@ -454,6 +465,7 @@ class DatasetContext:
             start_frame_glitch=start_frame_glitch,
             shared_prefix_frames=shared_prefix_frames,
             stale_state_baseline=stale_state_baseline,
+            state_degenerate=state_degenerate,
             sync_corr_baseline=sync_corr_baseline,
             **video_ctx,
         )
@@ -2130,8 +2142,23 @@ def check_staleness(ep: Episode, ctx: DatasetContext, cfg: Config, out: EpisodeR
     MAD this time. A dataset with no such baseline (``ctx.stale_state_baseline`` near 0, true
     of every dataset in the existing validation set) makes this a no-op: ``excess`` reduces to
     the old ``frac`` and the comparison is unchanged.
+
+    Skipped entirely when ``ctx.state_degenerate`` -- ``observation.state`` is an unpopulated
+    placeholder, bit-identical across every frame of every episode in the dataset, rather than
+    a real sensor reading. ``_stale_mask``'s bit-for-bit repeat test then trivially fires on
+    *every* frame where the action happens to be moving, by construction, with nothing to do
+    with the sensor actually stalling -- the same "the data never carried this signal" case
+    already handled for ``check_idle`` (see ``Dataset``'s "never vary across any frame"
+    warning), just not yet guarded here, since this check reads ``state`` bit-for-bit instead
+    of through ``ctx.action_scale``.
     """
-    if ep.state is None or ep.action is None or ctx.action_scale is None or ep.length < 3:
+    if (
+        ep.state is None
+        or ep.action is None
+        or ctx.action_scale is None
+        or ep.length < 3
+        or ctx.state_degenerate
+    ):
         return
     stale = _stale_mask(ep.action, ep.state, ctx.action_scale, ctx.idle_speed, ctx.fps)
     frac = float(stale.mean())

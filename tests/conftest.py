@@ -40,6 +40,9 @@ class EpisodeSpec:
     nan_state_at: list[int] = field(default_factory=list)  # frames with NaN in state[dim 0]
     nan_gripper_at: list[int] = field(default_factory=list)  # frames with NaN in action[gripper]
     frozen_action: bool = False  # action (and state) are bit-identical for the whole episode
+    degenerate_state: bool = False  # observation.state is a fixed constant for the whole
+    # episode, independent of action -- unlike frozen_action, the action still moves normally;
+    # simulates an unpopulated observation.state placeholder shipped as all-zero
     seed: int = 0
 
 
@@ -72,6 +75,9 @@ def make_episode(spec: EpisodeSpec) -> tuple[np.ndarray, np.ndarray, np.ndarray]
         state = np.vstack([np.repeat(action[:1], lag, 0), action[:-lag]])
     else:
         state = action.copy()
+    if spec.degenerate_state:
+        # same fixed value regardless of seed/episode, so it's constant dataset-wide too
+        state = np.zeros_like(action)
 
     for i in spec.spikes_at:
         action[i] += 40.0

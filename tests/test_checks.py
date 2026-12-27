@@ -2326,6 +2326,25 @@ def test_stale_state_ignores_a_dataset_wide_low_rate_baseline(make_dataset):
     assert "stale_state" in _checks(results[12])
 
 
+def test_stale_state_ignores_a_dataset_wide_degenerate_state(make_dataset):
+    """observation.state can be an unpopulated placeholder, bit-identical across every
+    frame of every episode (e.g. shipped as all-zero), while action still moves normally.
+    _stale_mask's bit-for-bit repeat test then trivially fires on every frame the action
+    happens to be moving -- nothing to do with a real stale sensor read -- the same
+    "data never carried this signal" case check_idle's own dataset-wide-constant handling
+    already covers, just for the other column. Found scanning lerobot/cmu_franka_exploration_
+    dataset: observation.state never varies across the whole dataset, and 89/199 episodes
+    were flagged stale_state (several down to score 70.0) purely from this."""
+    specs = [
+        EpisodeSpec(seconds=8.0, lead_idle_s=lead, seed=i, degenerate_state=True)
+        for i, lead in enumerate([0.0] * 6 + [6.5] * 6)
+    ]
+    results = _results(make_dataset, specs)
+
+    for r in results:
+        assert "stale_state" not in _checks(r), (r.episode_index, r.metrics, r.flags)
+
+
 def test_video_and_metadata_mismatch(make_dataset):
     specs = clean_specs()
     specs[1] = EpisodeSpec(video_span_s=6.0, seed=1)
