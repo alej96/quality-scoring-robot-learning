@@ -540,3 +540,36 @@ def test_malformed_v2x_tasks_jsonl_names_the_file(make_dataset):
 
     with pytest.raises(ValueError, match=r"tasks\.jsonl: invalid JSON"):
         load_dataset(root)
+
+
+def test_corrupted_v3_episodes_parquet_names_the_file(make_dataset):
+    """Found scoring a real Hub dataset (bangboomtata/humanoid-pick-cube): its
+    meta/episodes/chunk-000/file-000.parquet starts with the correct Parquet magic bytes
+    but is missing the trailing footer magic (confirmed directly: the file's own last 4
+    bytes aren't 'PAR1'), so the file is genuinely truncated as stored, not a bug in how
+    this loader reads it -- but pyarrow's own error for this
+    ('ArrowInvalid: Could not open Parquet input source \\'<Buffer>\\': ...') names neither
+    the file nor the dataset. It happens to already be caught as a ValueError (ArrowInvalid
+    is one) and printed as a one-line 'demoqc: ...' error rather than a raw traceback, but
+    with none of the context every other load error already names."""
+    root = make_dataset(clean_specs(2))
+    parquet_path = root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
+    data = bytearray(parquet_path.read_bytes())
+    assert bytes(data[-4:]) == b"PAR1"
+    data[-4:] = b"\x00\x00\x00\x00"
+    parquet_path.write_bytes(data)
+
+    with pytest.raises(ValueError, match=r"file-000\.parquet: invalid Parquet file"):
+        load_dataset(root)
+
+
+def test_corrupted_tasks_parquet_names_the_file(make_dataset):
+    root = make_dataset(clean_specs(2))
+    parquet_path = root / "meta" / "tasks.parquet"
+    data = bytearray(parquet_path.read_bytes())
+    assert bytes(data[-4:]) == b"PAR1"
+    data[-4:] = b"\x00\x00\x00\x00"
+    parquet_path.write_bytes(data)
+
+    with pytest.raises(ValueError, match=r"tasks\.parquet: invalid Parquet file"):
+        load_dataset(root)
