@@ -435,6 +435,19 @@ delimiter: line 4 column 5`, with no indication of which file -- or which datase
 from. `demoqc` catches this and prints `demoqc: <path>: invalid JSON (...)` (exit code 2)
 naming the exact file, instead of a bare parser error with nothing to go debug or report with.
 
+## A dataset whose own metadata or data file is a corrupted Parquet file
+
+A real community dataset's `meta/episodes/*.parquet` (v3.0), `meta/tasks.parquet` or a
+`data/*.parquet` file can itself be truncated or otherwise corrupted as stored on the Hub
+-- not a stray or misnamed file (see below), just broken bytes. `pyarrow`'s own error for
+this (`ArrowInvalid: Could not open Parquet input source '<Buffer>': ...`) names neither
+the file nor the dataset. `demoqc` catches this and prints
+`demoqc: <path>: invalid Parquet file (...)` (exit code 2) naming the exact file, the same
+way an invalid-JSON metadata file already is. Found on a real Hub dataset
+(`bangboomtata/humanoid-pick-cube`): its `meta/episodes/chunk-000/file-000.parquet` starts
+with the correct Parquet magic bytes but is missing the trailing footer magic (confirmed
+directly: its own last 4 bytes aren't `PAR1`), genuinely corrupted as uploaded.
+
 ## A stray file under `data/` that isn't part of the dataset
 
 A real dataset's `data/` directory can hold more than the LeRobot-format data files it

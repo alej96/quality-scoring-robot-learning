@@ -9,6 +9,53 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Name the file when a corrupted Parquet file crashes (opaquely) `demoqc score`/
+      `dedupe`/`export`/`push-report`.** Found scanning real Hub datasets beyond the
+      existing validation set (`list_datasets(filter="LeRobot", search="humanoid"/"drone"/
+      "tactile"/"spacemouse"/...)`, scoring ~25 with `demoqc score --max-episodes 15`):
+      `bangboomtata/humanoid-pick-cube` crashed with `demoqc: Could not open Parquet input
+      source '<Buffer>': Parquet magic bytes not found in footer. Either the file is
+      corrupted or this is not a parquet file.` -- a bare `pyarrow.lib.ArrowInvalid`
+      message with no indication of which file, or even which dataset, it came from.
+      Direct inspection (downloading the repo's files and comparing against
+      `HfApi.dataset_info`'s reported size) confirmed the file is genuinely broken as
+      stored on the Hub, not a download or path-resolution bug in this loader:
+      `meta/episodes/chunk-000/file-000.parquet` is exactly the size the Hub reports
+      (56588 bytes, so not truncated by `demoqc`'s own download), starts with the correct
+      Parquet magic bytes (`PAR1`), but its own last 4 bytes aren't the trailing footer
+      magic a valid Parquet file ends with -- someone's upload was itself cut short.
+      `pyarrow.lib.ArrowInvalid` is already a `ValueError` subclass, so this didn't crash
+      with a raw Python traceback -- `demoqc` already exits with a one-line `demoqc: ...`
+      message and code 2 -- it just wasn't a *useful* one, unlike every other load error
+      this tool already wraps with the file's own path (see the invalid-JSON entry below).
+      Fixed by adding `dataset._read_parquet_schema`/`_read_parquet_table`, thin wrappers
+      around `pq.read_schema`/`pq.read_table` that catch `pyarrow.ArrowException` and
+      re-raise a `ValueError` naming the exact path, the same pattern `_read_json`/
+      `_read_jsonl` already use for a malformed metadata file; every direct Parquet read
+      in `dataset.py` (`_needed_data_filenames`, `_read_frames`, `_read_episode_meta`,
+      `_read_tasks`) now goes through one of these two instead of calling `pyarrow`/
+      `pandas` directly. New `tests/test_dataset.py::test_corrupted_v3_episodes_parquet_
+      names_the_file` and `test_corrupted_tasks_parquet_names_the_file` (flip the last 4
+      bytes of a real, freshly-written test dataset's own `meta/episodes/chunk-000/
+      file-000.parquet`/`meta/tasks.parquet` from the valid footer magic to zero bytes,
+      reproducing the real dataset's exact corruption) fail without this change (confirmed:
+      the same bare, pathless `ArrowInvalid` message) and pass with it. Validated on the
+      real dataset: `demoqc score bangboomtata/humanoid-pick-cube --max-episodes 15` now
+      prints `demoqc: <path>/meta/episodes/chunk-000/file-000.parquet: invalid Parquet
+      file (...)`, naming the exact file, instead of the bare pyarrow message (this is a
+      genuinely broken upload, not a dataset `demoqc` can score either way -- the fix is
+      entirely about the error message, not recovering any data). Re-ran the full existing
+      validation set (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_
+      simple`, `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) at
+      `--max-episodes 20` and confirmed byte-identical scores before/after on
+      `lerobot/svla_so101_pickplace` via `git stash` on just `src/demoqc/dataset.py` (mean
+      97.0 both times), since every call site's successful-read behavior is unchanged --
+      only the exception path gained the file's own context. `pytest -m network` passes.
+      Follow-up: the same bare-`pyarrow`-error gap exists in `export.py`'s own direct
+      `pq.read_table` calls (re-reading already-validated source files during export); no
+      real dataset has shown a corrupted file surviving past the initial `load_dataset`
+      call to reach one of those, so this is deferred rather than guessed at.
+
 - [x] **Fix `check_staleness` flagging nearly every moving frame as a "stale read" when
       `observation.state` is a dataset-wide-constant placeholder.** Found scanning real
       Hub datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
@@ -4252,3 +4299,25 @@ Work top-down through **Next up**. Each item should ship in one focused session
   x89) -> 100.0 (0 flags) on the full 199 episodes. Full existing validation set
   unchanged; scanned 20 other real datasets beyond it with no other issue found.
   `pytest -m network` passes. See "Next up" for detail.
+- 2026-12-28: Fixed a corrupted Parquet file crashing `demoqc score`/`dedupe`/`export`/
+  `push-report` with a bare, pathless `pyarrow.lib.ArrowInvalid` message instead of the
+  one-line, file-naming `demoqc: ...` error every other load failure already gets. Found
+  on a real Hub dataset (`bangboomtata/humanoid-pick-cube`): its `meta/episodes/chunk-000/
+  file-000.parquet` is genuinely truncated as uploaded (right size per the Hub's own
+  metadata, correct leading magic bytes, missing the trailing footer magic). Every direct
+  Parquet read in `dataset.py` now goes through new `_read_parquet_schema`/
+  `_read_parquet_table` wrappers that fold the file's path into the error, the same
+  pattern already used for a malformed JSON metadata file. Full existing validation set
+  byte-identical (confirmed via `git stash`); scanned ~90 other real datasets across three
+  sessions this run (humanoids, drones, tactile sensors, spacemouse teleop, LeKiwi mobile
+  bases, MimicGen-style generated trajectories) with no other crash and no other clearly
+  miscalibrated check found -- one ambiguous finding (a MimicGen dataset,
+  `iantc104/RPL-UR5-PegInsert-Mimic-v0`, whose 6D-rotation action dims carry a recurring
+  but per-episode-varying mid-episode orientation jump) was investigated but not acted on:
+  even a deliberately loose dataset-wide "any dim, first few frames" test falls short of
+  this tool's own existing confidence floor (7/15 episodes, 47%, vs. the 50% floor
+  `_dataset_wide_start_frame_glitch` already uses for an analogous case), and the jump
+  could equally be a real trajectory-generation artifact or a genuine defect worth
+  flagging -- left alone rather than guessed at, consistent with how this file already
+  defers similarly ambiguous single-dataset findings elsewhere. `pytest -m network`
+  passes. See "Next up" for detail.
