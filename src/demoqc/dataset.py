@@ -50,6 +50,36 @@ def _read_jsonl(path: Path) -> list[dict]:
         raise ValueError(f"{path}: invalid JSON ({exc})") from exc
 
 
+def _read_parquet_schema(path: Path) -> set[str]:
+    """Like ``_read_json``, for a Parquet file's column names (``pq.read_schema``).
+
+    A real community dataset's own metadata Parquet file (``meta/episodes/*.parquet``,
+    ``meta/tasks.parquet``) can be truncated or otherwise corrupted on the Hub itself --
+    found on a real Hub dataset (``bangboomtata/humanoid-pick-cube``): its
+    ``meta/episodes/chunk-000/file-000.parquet`` starts with the correct Parquet magic
+    bytes but is missing the trailing footer magic (confirmed directly: the file's own
+    last 4 bytes aren't ``PAR1``), so the file is genuinely broken as stored, not a bug in
+    how this loader reads it. ``pyarrow``'s own error for this (``ArrowInvalid: Could not
+    open Parquet input source '<Buffer>': ...``) names neither the file nor the dataset --
+    the one thing a user would need to go report or work around. ``ArrowInvalid`` is a
+    ``ValueError`` subclass, so this already surfaced as a one-line ``demoqc: ...`` error
+    rather than a raw traceback, just without the file-path context every other load error
+    already has; folding the path in here, once, fixes every call site.
+    """
+    try:
+        return set(pq.read_schema(path).names)
+    except pa.ArrowException as exc:
+        raise ValueError(f"{path}: invalid Parquet file ({exc})") from exc
+
+
+def _read_parquet_table(path: Path, columns: list[str] | None = None) -> pa.Table:
+    """Like ``_read_parquet_schema``, for a Parquet file's data (``pq.read_table``)."""
+    try:
+        return pq.read_table(path, columns=columns)
+    except pa.ArrowException as exc:
+        raise ValueError(f"{path}: invalid Parquet file ({exc})") from exc
+
+
 def _flatten_feature_names(names: object) -> list[str] | None:
     """Normalize a ``meta/info.json`` feature's ``names`` into a flat, per-dim list.
 
@@ -674,9 +704,9 @@ def _needed_data_filenames(root: Path, info: dict, want: frozenset[int]) -> set[
     cols = ["episode_index", "data/chunk_index", "data/file_index"]
     frames = []
     for f in episode_files:
-        if not set(cols).issubset(pq.read_schema(f).names):
+        if not set(cols).issubset(_read_parquet_schema(f)):
             return None
-        frames.append(pq.read_table(f, columns=cols).to_pandas())
+        frames.append(_read_parquet_table(f, columns=cols).to_pandas())
     df = pd.concat(frames, ignore_index=True)
     hit = df[df["episode_index"].isin(want)]
     pairs = hit[["data/chunk_index", "data/file_index"]].drop_duplicates()
@@ -767,8 +797,8 @@ def _read_frames(
     tables = []
     stale_episode_index_files: list[int] = []
     for f in files:
-        names = set(pq.read_schema(f).names)
-        table = pq.read_table(f, columns=[c for c in wanted_columns if c in names])
+        names = _read_parquet_schema(f)
+        table = _read_parquet_table(f, columns=[c for c in wanted_columns if c in names])
         # v2.x is one episode per file, named by that episode's index (the ``data_path``
         # template in meta/info.json embeds it directly, and meta/episodes.jsonl's own
         # ``episode_index`` already assumes the filename is authoritative -- see
@@ -859,7 +889,7 @@ def _read_episode_meta(
     meta: dict[int, dict] = {}
     v3_files = sorted((root / "meta" / "episodes").rglob("*.parquet"))
     if v3_files:
-        df = pd.concat([pd.read_parquet(f) for f in v3_files], ignore_index=True)
+        df = pd.concat([_read_parquet_table(f).to_pandas() for f in v3_files], ignore_index=True)
         counts = df["episode_index"].value_counts()
         duplicate_indices = sorted(int(i) for i in counts[counts > 1].index)
         dup_set = set(duplicate_indices)
@@ -957,7 +987,7 @@ def _read_v2_episode_stats(
 def _read_tasks(root: Path) -> dict[int, str]:
     parquet = root / "meta" / "tasks.parquet"
     if parquet.exists():
-        df = pd.read_parquet(parquet)
+        df = _read_parquet_table(parquet).to_pandas()
         # v3.0 stores the task string as the index and task_index as a column
         return {int(i): str(t) for t, i in zip(df.index, df["task_index"], strict=True)}
     jsonl = root / "meta" / "tasks.jsonl"
