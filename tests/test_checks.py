@@ -1550,6 +1550,63 @@ def test_smoothness_jerkier_than_peers_excludes_gripper_regrips():
     assert any("jerkier than peers" in f.message for f in jerky.flags)
 
 
+def _multi_task_ldlj_dataset() -> Dataset:
+    """A synthetic multi-task dataset: a 20-episode "fold" task whose episodes are a
+    tight cluster of the same smooth reach motion (plus one genuinely, drastically
+    jerkier "fold" episode), and a 9-episode "grab" task whose episodes are a
+    different, inherently jerkier motion -- but just as tight a cluster among
+    themselves, i.e. no individual "grab" episode is a worse recording than any other.
+    """
+    fold = [_reach_episode(i, 0.3 + 0.01 * i, 5.0, 0.1 * i) for i in range(20)]
+    jerky_fold = _reach_episode(20, 0.3, 20.0, 0.0)  # genuinely jerkier within "fold"
+    grab = [_reach_episode(21 + i, 3.0 + 0.02 * i, 5.0, 0.05 * i) for i in range(9)]
+
+    for ep in [*fold, jerky_fold]:
+        ep.task = "fold the towel"
+    for ep in grab:
+        ep.task = "grab the cup"
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*fold, jerky_fold, *grab],
+    )
+
+
+def test_smoothness_jerkier_than_peers_scoped_per_task():
+    # Found on a real Hub dataset (villekuosmanen/kitchen_interactions, 17 tasks):
+    # scored with `--max-episodes 15`, 4/5 episodes of its "pick up the microwave
+    # lid" task carried a "much jerkier than peers" flag (z=-3.1 to -3.6) purely
+    # because that task's own simpler, single-arm motion is naturally jerkier than
+    # the "open the bin, place the item, close the lid" task dominating the rest of
+    # the loaded peer group -- not a worse recording, confirmed directly: that
+    # task's own 5 episodes have an almost identical LDLJ to each other. Comparing
+    # peers across the whole, multi-task dataset at once (as a first version of this
+    # fix did for `_dataset_wide_shared_value_prefix_frames`) produces exactly this
+    # false positive: the pooled population's own median/MAD is dominated by the
+    # larger task, so the smaller task's consistently-different (not consistently
+    # *worse*) LDLJ reads as a wall of outliers. Fails without this change (confirmed
+    # via `git stash` on just `src/demoqc/checks.py`): every "grab the cup" episode
+    # gets "much jerkier than peers" (z=-11.4 to -11.9).
+    results = {r.episode_index: r for r in evaluate(_multi_task_ldlj_dataset())}
+
+    for i in range(20):
+        assert "smoothness" not in _checks(results[i]), (i, results[i].flags)
+
+    # a genuinely, drastically jerkier episode within its own task is still caught
+    jerky = results[20]
+    assert jerky.metrics["ldlj_z"] < Config().jerk_z
+    assert any("jerkier than peers" in f.message for f in jerky.flags)
+
+    # the "grab" task has too few of its own peers (9 < min_ldlj_peers) to judge --
+    # no flag, and no ldlj_z metric either, not a flag suppressed some other way
+    for i in range(21, 30):
+        assert "ldlj_z" not in results[i].metrics, (i, results[i].metrics)
+        assert "smoothness" not in _checks(results[i]), results[i].flags
+
+
 def _gripper_snap_dataset() -> Dataset:
     """A synthetic dataset with five normal, continuously-moving joint dims plus a
     gripper dim that sits at a steady setpoint with small encoder jitter for almost
