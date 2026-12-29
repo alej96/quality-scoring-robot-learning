@@ -9,6 +9,57 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Scope `check_smoothness`'s "jerkier than peers" (LDLJ) peer comparison by task,
+      instead of across the whole dataset.** Found scanning real Hub datasets beyond the
+      existing validation set (`list_datasets(filter="LeRobot", search="kitchen"/"dual
+      arm"/"assembly"/...)`, scoring ~15 with `demoqc score --max-episodes 15`):
+      `villekuosmanen/kitchen_interactions` (a bimanual arx5, 17 different kitchen tasks)
+      carried a `smoothness` "much jerkier than peers" flag on 4/15 episodes (z=-3.1 to
+      -3.6, mean score 95.8). Direct inspection found every flagged episode belongs to the
+      same task ("Pick up the plastic microwave lid from the shelf, then place it on the
+      counter next to you"), a single-arm pick-and-place, while the rest of the loaded
+      episodes belong to a different, multi-step bimanual task ("First open the recycling
+      bin's lid, then pick <item> and place it inside the bin before closing the lid").
+      Recomputing each flagged episode's own raw LDLJ confirmed it's no worse than its own
+      4 task-mates' (all within ~1.5 nats of each other); the flag only appears because
+      `check_relative` computed one dataset-wide median/MAD from all 15 loaded episodes
+      regardless of task, and the microwave-lid task's simpler, shorter, single-arm motion
+      is systematically (not individually) jerkier than the recycling-bin task's -- the
+      exact same "comparing across tasks produces a systematic bias, not per-episode noise"
+      failure mode `_dataset_wide_shared_value_prefix_frames` already guards against for a
+      different part of this check. Fixed by grouping `results` by `EpisodeResult.task`
+      before computing the LDLJ median/MAD and applying `min_ldlj_peers`/`min_ldlj_diff`,
+      so each task's own peer group gets its own baseline (one `None` group, i.e. the whole
+      dataset, for a dataset with no per-episode task string -- a no-op for the common
+      case). A task group with fewer than `min_ldlj_peers` episodes gets no `ldlj_z` and no
+      flag at all, the same "too few peers to know what's normal" fallback already used for
+      the single-group case. New
+      `tests/test_checks.py::test_smoothness_jerkier_than_peers_scoped_per_task` (two
+      synthetic tasks: a 20-episode tight cluster plus one genuinely, drastically jerkier
+      episode of the same task, and a 9-episode tight cluster of a different, inherently
+      jerkier motion) fails without this change (confirmed via `git stash` on just
+      `src/demoqc/checks.py`: every one of the second task's 9 episodes gets "much jerkier
+      than peers", z=-10.3 to -11.9) and passes with it -- the genuinely jerkier episode is
+      still caught, and the smaller task (9 < `min_ldlj_peers`) gets no flag rather than a
+      wrong one. Validated on the real dataset: `demoqc score villekuosmanen/
+      kitchen_interactions --max-episodes 15` went from mean 95.8 (`smoothness` x4) to mean
+      99.4 (0 `smoothness` flags); re-ran at `--max-episodes 20/25/30/40` (all previously
+      false-positive, per the real dataset's 17-task mix of group sizes) and all now score
+      99.3-99.8 with 0 `smoothness` flags; the full 50-episode run was already 0 flags
+      before this fix (the false positive needs a `--max-episodes` slice landing on an
+      unbalanced subset of tasks, a documented, real workflow for large datasets). Re-ran
+      the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`: unchanged
+      scores and flags on every one (none of their episodes carry a per-episode task
+      string, so each falls into the single `None` group, identical to the old behavior).
+      `pytest -m network` passes.
+      Follow-up: the `length` check (`check_relative`'s "unusually long/short" active-
+      duration z-score) compares the same way, dataset-wide regardless of task, and could
+      have the same systematic-bias failure mode on a multi-task dataset whose tasks have
+      different typical durations; no real false positive found there yet (deferred rather
+      than guessed at).
+
 - [x] **Name the file when a corrupted Parquet file crashes (opaquely) `demoqc score`/
       `dedupe`/`export`/`push-report`.** Found scanning real Hub datasets beyond the
       existing validation set (`list_datasets(filter="LeRobot", search="humanoid"/"drone"/
@@ -4321,3 +4372,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   flagging -- left alone rather than guessed at, consistent with how this file already
   defers similarly ambiguous single-dataset findings elsewhere. `pytest -m network`
   passes. See "Next up" for detail.
+
+- 2026-12-29: Scoped `check_smoothness`'s "jerkier than peers" (LDLJ) peer comparison by
+  task instead of across the whole dataset, fixing a false positive on
+  `villekuosmanen/kitchen_interactions` (17 kitchen tasks): a single-arm task's episodes
+  were flagged "much jerkier than peers" purely for being compared against a different,
+  multi-step bimanual task's own typical jerk. `demoqc score --max-episodes 15` went from
+  mean 95.8 (`smoothness` x4) to mean 99.4 (0 flags); `--max-episodes 20/25/30/40` all
+  similarly fixed. Full existing validation set unchanged. `pytest -m network` passes. See
+  "Next up" for detail.
