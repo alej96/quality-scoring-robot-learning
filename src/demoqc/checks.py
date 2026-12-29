@@ -2531,39 +2531,56 @@ def check_relative(
                     )
                 )
 
-    ldlj = np.array([r.metrics.get("ldlj", np.nan) for r in results])
-    valid = ldlj[np.isfinite(ldlj)]
-    if len(valid) >= cfg.min_ldlj_peers:
-        # LDLJ is a log, so a fixed gap in nats is a fixed *relative* change in the
-        # underlying (always-positive) dimensionless jerk integral, regardless of this
-        # dataset's own absolute LDLJ range -- unlike the length check above, there's no
-        # natural "percent of the median" floor for a quantity that can be negative. A
-        # task whose episodes are all a close variation on the same motion (most real
-        # datasets) makes the *majority* cluster tightly, so the population MAD reflects
-        # only that majority's tiny spread even when a handful of episodes sit well above
-        # it (e.g. a few notably smoother demos) -- found on a real Hub dataset
-        # (EPITECH-LILLE/eval_training): one episode (z=-3.6 on a 20-episode peer group)
-        # had an LDLJ gap of only ~0.6 nats from the median, and the same episode, scored
-        # against the full 40-episode dataset instead, had z=-0.68 (not flagged) for an
-        # almost identical raw LDLJ -- the z-score, not the episode, had changed. Real
-        # jerkier-than-peers episodes already in the validated benchmark set (e.g.
-        # shylee/so100_cube, jccj/so100_block_in_cup) all have gaps of 1.4+ nats, well
-        # clear of this floor.
-        #
-        # The ``min_ldlj_diff`` floor alone doesn't close this at the smallest peer
-        # groups: found on a real Hub dataset (RoboCOIN/Galbot_G1_fold_clothes_1,
-        # 20 episodes) scored with `--max-episodes 5` or `6` (the "quick preview of a
-        # huge dataset" workflow this flag exists for) -- episode 0's LDLJ sits ~1.2-1.4
-        # nats below the other 4-5 episodes' near-identical values, clearing both
-        # ``jerk_z`` (z=-3.1 to -4.6) and ``min_ldlj_diff``, so it's flagged "much jerkier
-        # than peers". Scored with 8+ episodes instead, several more episodes turn out to
-        # share that same, ordinary LDLJ, and the larger population's own MAD makes the
-        # z-score fall well short of the threshold -- the same "too few peers to know
-        # what's normal" instability as the already-fixed EPITECH-LILLE case, just not
-        # closed by a fixed nat floor alone when the tiny peer group's median/MAD fits
-        # everything but the one episode being tested almost exactly.
+    # LDLJ is a log, so a fixed gap in nats is a fixed *relative* change in the
+    # underlying (always-positive) dimensionless jerk integral, regardless of this
+    # dataset's own absolute LDLJ range -- unlike the length check above, there's no
+    # natural "percent of the median" floor for a quantity that can be negative. A
+    # task whose episodes are all a close variation on the same motion (most real
+    # datasets) makes the *majority* cluster tightly, so the population MAD reflects
+    # only that majority's tiny spread even when a handful of episodes sit well above
+    # it (e.g. a few notably smoother demos) -- found on a real Hub dataset
+    # (EPITECH-LILLE/eval_training): one episode (z=-3.6 on a 20-episode peer group)
+    # had an LDLJ gap of only ~0.6 nats from the median, and the same episode, scored
+    # against the full 40-episode dataset instead, had z=-0.68 (not flagged) for an
+    # almost identical raw LDLJ -- the z-score, not the episode, had changed. Real
+    # jerkier-than-peers episodes already in the validated benchmark set (e.g.
+    # shylee/so100_cube, jccj/so100_block_in_cup) all have gaps of 1.4+ nats, well
+    # clear of this floor.
+    #
+    # The ``min_ldlj_diff`` floor alone doesn't close this at the smallest peer
+    # groups: found on a real Hub dataset (RoboCOIN/Galbot_G1_fold_clothes_1,
+    # 20 episodes) scored with `--max-episodes 5` or `6` (the "quick preview of a
+    # huge dataset" workflow this flag exists for) -- episode 0's LDLJ sits ~1.2-1.4
+    # nats below the other 4-5 episodes' near-identical values, clearing both
+    # ``jerk_z`` (z=-3.1 to -4.6) and ``min_ldlj_diff``, so it's flagged "much jerkier
+    # than peers". Scored with 8+ episodes instead, several more episodes turn out to
+    # share that same, ordinary LDLJ, and the larger population's own MAD makes the
+    # z-score fall well short of the threshold -- the same "too few peers to know
+    # what's normal" instability as the already-fixed EPITECH-LILLE case, just not
+    # closed by a fixed nat floor alone when the tiny peer group's median/MAD fits
+    # everything but the one episode being tested almost exactly.
+    #
+    # Peers are grouped by ``Episode.task`` (one ``None`` group, i.e. the whole
+    # dataset, when it carries no per-episode task string) for the same reason
+    # ``_dataset_wide_shared_value_prefix_frames`` already groups by task: a
+    # multi-task dataset's own tasks can have systematically different jerk, not
+    # just episode-to-episode noise around one shared baseline. Found on a real Hub
+    # dataset (``villekuosmanen/kitchen_interactions``, 17 tasks): comparing a
+    # single-arm "pick up the microwave lid" episode's LDLJ against a peer group
+    # dominated by multi-step, bimanual "open the bin, place the item, close the
+    # lid" episodes flagged 4/5 of that task's episodes "much jerkier than peers"
+    # (z=-3.1 to -3.6) -- not a jerkier recording, just a shorter, simpler motion
+    # scored against a baseline built from a different task's own typical jerk.
+    task_groups: dict[str | None, list[EpisodeResult]] = {}
+    for r in results:
+        task_groups.setdefault(r.task, []).append(r)
+    for group in task_groups.values():
+        ldlj = np.array([r.metrics.get("ldlj", np.nan) for r in group])
+        valid = ldlj[np.isfinite(ldlj)]
+        if len(valid) < cfg.min_ldlj_peers:
+            continue
         median_ldlj = float(np.median(valid))
-        for r in results:
+        for r in group:
             value = r.metrics.get("ldlj")
             if value is None or not np.isfinite(value):
                 continue
