@@ -9,6 +9,58 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Scope `check_relative`'s "unusually short/long" `length` comparison by task, the
+      same way its LDLJ comparison already is.** This is the follow-up noted on the LDLJ
+      per-task fix below: "the `length` check ... compares the same way, dataset-wide
+      regardless of task, and could have the same systematic-bias failure mode on a
+      multi-task dataset whose tasks have different typical durations; no real false
+      positive found there yet (deferred rather than guessed at)." Found scanning real
+      Hub datasets beyond the existing validation set (`list_datasets(filter="LeRobot",
+      search="multi-task"/"multitask"/"household"/...)`, scoring ~10 with `demoqc score
+      --max-episodes 15`): `villekuosmanen/move_objects_multitask` (140 episodes, 58
+      distinct tasks of wildly different complexity, from "slide the coffee cup to the
+      right" to "pick up the large pot with both hands and place it on the shelf behind
+      you") had its one 3-episode "pick up the large pot..." task's longest episode
+      (32.0s of active time) flagged "unusually long" (z=4.4) purely because the other
+      57 tasks are much quicker "pick up X and place it inside the cardboard box" demos
+      that pull the whole-dataset median down to 13.7s. Direct inspection confirmed this
+      episode is the longest of only 3 peers doing a task that's genuinely, consistently
+      slower (peers: 24.16s, 20.52s, 32.0s) -- not a worse recording, the same
+      "comparing across tasks produces a systematic bias, not per-episode noise" failure
+      mode already fixed for the LDLJ comparison and `_dataset_wide_shared_value_prefix_
+      frames`. Fixed by grouping `results` by `EpisodeResult.task` before computing the
+      active-duration median/z for the `length` check too, mirroring the LDLJ grouping
+      immediately below it in `check_relative`; a task group smaller than the new
+      `min_length_peers` (5, matching the pre-existing overall `len(results) < 5` gate)
+      gets no `active_z` and no flag at all, the same "too few peers to know what's
+      normal" fallback. New `tests/test_checks.py::test_length_outlier_scoped_per_task`
+      (a 26-episode "quick task" with one real abort, a 6-episode "slow task" cluster
+      with one genuinely longer episode, and a 3-episode "tiny task" too small to judge)
+      fails without this change (confirmed via `git stash` on just
+      `src/demoqc/checks.py`: every one of the 5 ordinary "slow task" episodes gets
+      "unusually long" at z=21.3 against the "quick task" majority) and passes with it --
+      the genuine abort and the genuine overrun are still caught, and the too-small
+      "tiny task" group gets no flag rather than a wrong one. Validated on the real
+      dataset: `demoqc score villekuosmanen/move_objects_multitask` (full 140 episodes)
+      went from mean 98.1 (`length` x1, the false positive) to mean 98.0 (`length` x3 --
+      confirmed directly these are genuine within-task outliers: episode 113 at 17.0s vs
+      its "laser pointer" task peers' 9.3-11.4s, episode 127 at 10.2s vs its "USB drive"
+      task peers' 13.2-14.7s, episode 139 at 19.2s vs its "tape roll" task peers' mostly
+      8-12s -- real aborted/overrun demos the old dataset-wide comparison was masking,
+      not just a false-positive removal). Re-ran the full existing validation set
+      (`lerobot/svla_so101_pickplace`, `masato-ka/so100_cutlery_handling_simple`,
+      `aaronsu11/so100_lego`, `shylee/so100_cube`, `jccj/so100_block_in_cup`) at
+      `--max-episodes 20`: byte-identical scores and flags before/after this change on
+      every one (97.0 / 94.6 / 89.3 / 99.9 / 95.9, no `length` flags on any of them
+      either way), confirming this is a no-op whenever a dataset carries no per-episode
+      task string (the common case, where every episode falls into the single `None`
+      group exactly as before). `pytest -m network` passes.
+      Follow-up: none known -- every other multi-task dataset scanned this session
+      (beyond the one above: `lerobot/aloha_mobile_cabinet`/`_chair`/`_shrimp`,
+      `lerobot/unitreeh1_rearrange_objects`/`_warehouse`/`_two_robot_greeting`,
+      `unitreerobotics/G1_Dex3_BlockStacking_Dataset`/`_CameraPackaging_Dataset`) either
+      has no per-episode task string or scored cleanly with no `length` flag either way.
+
 - [x] **Scope `check_smoothness`'s "jerkier than peers" (LDLJ) peer comparison by task,
       instead of across the whole dataset.** Found scanning real Hub datasets beyond the
       existing validation set (`list_datasets(filter="LeRobot", search="kitchen"/"dual
@@ -4381,3 +4433,11 @@ Work top-down through **Next up**. Each item should ship in one focused session
   mean 95.8 (`smoothness` x4) to mean 99.4 (0 flags); `--max-episodes 20/25/30/40` all
   similarly fixed. Full existing validation set unchanged. `pytest -m network` passes. See
   "Next up" for detail.
+- 2026-12-30: Scoped `check_relative`'s "unusually short/long" `length` comparison by
+  task too, the deferred follow-up from the LDLJ fix above. Fixed a false positive on
+  `villekuosmanen/move_objects_multitask` (58 tasks): a 3-episode "pick up the large pot"
+  task's longest episode was flagged "unusually long" purely for being compared against
+  57 much quicker tasks' dataset-wide median. `demoqc score` on the full 140 episodes went
+  from mean 98.1 (`length` x1, the false positive) to mean 98.0 (`length` x3, confirmed
+  genuine within-task aborts/overruns the old comparison was masking). Full existing
+  validation set unchanged. `pytest -m network` passes. See "Next up" for detail.
