@@ -52,6 +52,10 @@ class Config:
     # the dataset's own baseline (DatasetContext.stale_state_baseline) by more than this
     outlier_z: float = 3.5
     min_relative_length_diff: float = 0.25
+    min_length_peers: int = 5  # the "unusually short/long" length comparison needs at
+    # least this many episodes in the same task's own peer group (one group, i.e. the
+    # whole dataset, when it carries no per-episode task string) before trusting that
+    # group's own median/MAD -- see check_relative
     jerk_z: float = -3.0
     min_ldlj_diff: float = 1.0  # jerkier-than-peers also needs an LDLJ gap from the median
     # of at least this many nats (~2.7x the underlying jerk integral) -- guards against a
@@ -2502,34 +2506,55 @@ def check_relative(
         return
     # Many recorders use a fixed episode duration, so compare active (trimmed) time and
     # require a material relative difference, not just a large z on a tiny spread.
+    # Peers are grouped by ``Episode.task`` (one ``None`` group, i.e. the whole dataset,
+    # when it carries no per-episode task string) the same way the LDLJ comparison below
+    # already is: a multi-task dataset's own tasks can have systematically different
+    # typical durations, not just episode-to-episode noise around one shared baseline.
+    # Found on a real Hub dataset (villekuosmanen/move_objects_multitask, 58 tasks,
+    # 140 episodes): a 3-episode "pick up the large pot with both hands and place it on
+    # the shelf behind you" task (its own episodes 20.5-32.0s of active time) had its
+    # longest episode flagged "unusually long" (z=4.4) purely because the other 57,
+    # much quicker "pick up X and place it inside the cardboard box" tasks pull the
+    # whole-dataset median down to 13.7s -- not a longer recording, that episode is the
+    # longest of only 3 peers doing a task that's genuinely, consistently slower. A task
+    # group smaller than ``min_length_peers`` gets no ``active_z`` and no flag at all,
+    # the same "too few peers to know what's normal" fallback the LDLJ comparison below
+    # already uses, since 2-4 peers' own median/MAD can't be trusted either way.
     if "length" not in disabled_checks:
-        active = np.array([_active_s(r) for r in results])
-        median = float(np.median(active))
-        for r, value in zip(results, active, strict=True):
-            r.metrics["active_s"] = value
-            z = _robust_z(value, active)
-            r.metrics["active_z"] = z
-            material = abs(value - median) > cfg.min_relative_length_diff * median
-            if z < -cfg.outlier_z and material:
-                r.flags.append(
-                    Flag(
-                        "length",
-                        WARN,
-                        f"unusually short: {value:.1f}s of activity vs median "
-                        f"{median:.1f}s (z={z:.1f}); aborted demo?",
-                        10,
+        for r in results:
+            r.metrics["active_s"] = _active_s(r)
+        task_groups: dict[str | None, list[EpisodeResult]] = {}
+        for r in results:
+            task_groups.setdefault(r.task, []).append(r)
+        for group in task_groups.values():
+            if len(group) < cfg.min_length_peers:
+                continue
+            active = np.array([r.metrics["active_s"] for r in group])
+            median = float(np.median(active))
+            for r, value in zip(group, active, strict=True):
+                z = _robust_z(value, active)
+                r.metrics["active_z"] = z
+                material = abs(value - median) > cfg.min_relative_length_diff * median
+                if z < -cfg.outlier_z and material:
+                    r.flags.append(
+                        Flag(
+                            "length",
+                            WARN,
+                            f"unusually short: {value:.1f}s of activity vs median "
+                            f"{median:.1f}s (z={z:.1f}); aborted demo?",
+                            10,
+                        )
                     )
-                )
-            elif z > cfg.outlier_z and material:
-                r.flags.append(
-                    Flag(
-                        "length",
-                        INFO,
-                        f"unusually long: {value:.1f}s of activity vs median "
-                        f"{median:.1f}s (z={z:.1f})",
-                        5,
+                elif z > cfg.outlier_z and material:
+                    r.flags.append(
+                        Flag(
+                            "length",
+                            INFO,
+                            f"unusually long: {value:.1f}s of activity vs median "
+                            f"{median:.1f}s (z={z:.1f})",
+                            5,
+                        )
                     )
-                )
 
     # LDLJ is a log, so a fixed gap in nats is a fixed *relative* change in the
     # underlying (always-positive) dimensionless jerk integral, regardless of this
