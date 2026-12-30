@@ -2466,6 +2466,63 @@ def test_disable_check_length_has_no_episode_half_but_still_works(make_dataset):
     assert all("length" not in _checks(r) for r in results)
 
 
+def _moving_episode(idx: int, n_frames: int, task: str | None) -> Episode:
+    """A single-dim episode that moves at a constant speed throughout -- no idle at the
+    start or end, so ``_active_s`` equals ``duration_s`` exactly and the length check's
+    only signal is each episode's own frame count.
+    """
+    t = np.arange(n_frames)
+    action = (0.1 * t)[:, None]
+    ep = Episode(index=idx, timestamps=t / FPS, frame_index=t, action=action, state=action.copy())
+    ep.task = task
+    return ep
+
+
+def test_length_outlier_scoped_per_task():
+    # Found on a real Hub dataset (villekuosmanen/move_objects_multitask, 58 tasks,
+    # 140 episodes): its 3-episode "pick up the large pot with both hands and place it
+    # on the shelf behind you" task (own episodes 20.5-32.0s of active time) had its
+    # longest episode flagged "unusually long" (z=4.4) purely because the other 57
+    # tasks are much quicker "pick up X and place it inside the cardboard box" demos
+    # that pull the whole-dataset median down to 13.7s -- not a longer recording, that
+    # episode is the longest of only 3 peers doing a task that's genuinely slower.
+    # Fails without this change (confirmed via `git stash` on just
+    # `src/demoqc/checks.py`): every "slow task" episode below is flagged "unusually
+    # long" against the "quick task" majority, even though each is an ordinary
+    # recording of its own, genuinely slower task.
+    quick = [_moving_episode(i, 60 + i, "quick task") for i in range(25)]  # ~2.0-2.8s
+    quick_aborted = _moving_episode(25, 12, "quick task")  # a real abort, ~0.4s
+    slow = [_moving_episode(26 + i, 360 + 2 * i, "slow task") for i in range(5)]  # ~12s
+    slow_long = _moving_episode(31, 600, "slow task")  # genuinely longer, ~20s
+    tiny = [_moving_episode(32 + i, 360 + i, "tiny task") for i in range(3)]  # ~12s
+
+    ds = Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*quick, quick_aborted, *slow, slow_long, *tiny],
+    )
+    results = {r.episode_index: r for r in evaluate(ds)}
+
+    for i in range(25):
+        assert "length" not in _checks(results[i]), (i, results[i].flags)
+    assert "length" in _checks(results[25])
+
+    # the "slow task" cluster is systematically slower than "quick task", not
+    # individually abnormal -- no false "unusually long" flag dataset-wide
+    for i in range(26, 31):
+        assert "length" not in _checks(results[i]), (i, results[i].flags)
+    # a genuinely longer episode within its own "slow task" peers is still caught
+    assert "length" in _checks(results[31])
+
+    # "tiny task" has too few of its own peers (3 < min_length_peers) to judge -- no
+    # flag, and no active_z metric either, not a flag suppressed some other way
+    for i in range(32, 35):
+        assert "active_z" not in results[i].metrics, (i, results[i].metrics)
+        assert "length" not in _checks(results[i]), results[i].flags
+
+
 def test_sync_lag_outlier(make_dataset):
     # every episode's follower tracks the leader with a 1-frame delay, except one that
     # was recorded with a USB latency spike and lags by 6 frames (0.2s at 30fps)
