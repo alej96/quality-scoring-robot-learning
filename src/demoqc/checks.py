@@ -120,6 +120,17 @@ class Config:
     # _dataset_wide_start_frame_glitch. Lower than start_transient_min_frac since the
     # defect this catches is specifically one where no single dim ever gets hit often
     # enough on its own to clear that higher per-dim bar.
+    end_frame_glitch_tail_s: float = 4.0  # a big step on *some* action dim (a different
+    # one each time) somewhere in the final this-many seconds of the episode -- a time
+    # window, not a frame count, since an end-of-recording reset takes a variable number of
+    # frames to settle depending on how fast it happens -- counts as a dataset-wide
+    # controller-release glitch, not a per-episode defect, once it happens in at least
+    # end_frame_glitch_min_frac of the episodes; mirrors start_frame_glitch_min_frac,
+    # anchored to the end instead of step-index 0 -- see _dataset_wide_end_frame_glitch
+    end_frame_glitch_min_frac: float = 0.5  # see end_frame_glitch_tail_s. Lower than
+    # start_transient_min_frac for the same reason start_frame_glitch_min_frac is: the
+    # defect this catches is specifically one where no single dim ever gets hit often
+    # enough on its own to clear that higher per-dim bar.
     shared_value_prefix_tol: float = 1e-3  # a dim's leading run of frames counts as a
     # dataset-wide shared (scripted) trajectory prefix if its raw value stays within this
     # fraction of the dim's own scale across start_transient_min_frac of the episodes --
@@ -263,6 +274,12 @@ class DatasetContext:
     # time) has a big step at the episode's very first step in enough episodes to be a
     # dataset-wide first-sample glitch rather than per-episode jerkiness -- see
     # _dataset_wide_start_frame_glitch
+    end_frame_glitch: bool = False  # whether *some* action dim (a different one each time)
+    # has a big step somewhere in the final end_frame_glitch_tail_s seconds in enough
+    # episodes to be a dataset-wide controller-release glitch (e.g. a VR/teleop
+    # end-effector target snapping back toward a home/neutral pose the instant the
+    # operator releases it, still inside the recorded episode) rather than per-episode
+    # jerkiness -- see _dataset_wide_end_frame_glitch
     shared_prefix_frames: dict[str | None, np.ndarray] = field(default_factory=dict)  # per-
     # task (None if the dataset has no per-episode task string) dict of per-dim leading-
     # frame counts whose raw action value is shared within that task group (a scripted
@@ -321,6 +338,9 @@ class DatasetContext:
             dead_cameras=_dead_dataset_wide_cameras(ds.episodes, cfg),
         )
         actions = [e.action for e in ds.episodes if e.action is not None and len(e.action) > 1]
+        episodes_with_action = [
+            e for e in ds.episodes if e.action is not None and len(e.action) > 1
+        ]
         tasks = [e.task for e in ds.episodes if e.action is not None and len(e.action) > 1]
         states = [e.state for e in ds.episodes if e.state is not None and len(e.state) > 1]
         state_degenerate = False
@@ -440,6 +460,14 @@ class DatasetContext:
         start_frame_glitch = _dataset_wide_start_frame_glitch(
             step_arrays, step_p99, cfg.spike_factor, cfg.start_frame_glitch_min_frac
         )
+        end_frame_glitch = _dataset_wide_end_frame_glitch(
+            episodes_with_action,
+            step_arrays,
+            step_p99,
+            cfg.spike_factor,
+            cfg.end_frame_glitch_tail_s,
+            cfg.end_frame_glitch_min_frac,
+        )
         shared_prefix_frames = _dataset_wide_shared_value_prefix_frames(
             actions, tasks, scale, cfg.start_transient_min_frac, cfg.shared_value_prefix_tol
         )
@@ -467,6 +495,7 @@ class DatasetContext:
             half_quaternion_groups=half_quaternion_groups,
             start_transient_dims=start_transient_dims,
             start_frame_glitch=start_frame_glitch,
+            end_frame_glitch=end_frame_glitch,
             shared_prefix_frames=shared_prefix_frames,
             stale_state_baseline=stale_state_baseline,
             state_degenerate=state_degenerate,
@@ -1497,6 +1526,58 @@ def _dataset_wide_start_transient_dims(
     return np.isfinite(step_p99) & (frac >= min_frac)
 
 
+def _dataset_wide_end_frame_glitch(
+    episodes: list[Episode],
+    step_arrays: list[np.ndarray],
+    step_p99: np.ndarray,
+    spike_factor: float,
+    tail_s: float,
+    min_frac: float,
+) -> bool:
+    """Whether at least ``min_frac`` of the dataset's episodes have a big step (exceeding
+    ``spike_factor * step_p99``) on *some* action dim somewhere in the final ``tail_s``
+    seconds of the episode -- a time window, not a frame count, since this ending takes a
+    variable number of frames to settle episode to episode -- regardless of which dim,
+    unlike ``_dataset_wide_start_transient_dims``'s per-dim recurrence test. The
+    end-of-episode mirror of ``_dataset_wide_start_frame_glitch``.
+
+    Found on a real Hub dataset (``etince11e/bi_arx5_quest_webxr_test``, a bimanual arm
+    teleoperated via a VR/WebXR headset, 6D continuous-rotation ``*_tcp.r1``..``r6`` action
+    dims): every one of 15/15 episodes carried a `smoothness` "abrupt action jump(s)" flag
+    (mean score 88.4, every episode below 100), always within the episode's last ~0.6-3.1s,
+    consistent with the end-effector pose snapping back toward a near-upright orientation
+    the instant the VR controller is released at the end of the recording -- confirmed
+    directly that *some* rotation dim always glitches there, but, like the redundant-pose
+    case below, scattered across a different, inconsistent subset of the six rotation dims
+    each time (e.g. ``right_tcp.r2``/``r4``/``r6`` on one episode, ``left_tcp.r4``/``r5`` on
+    another), so no individual dim's own per-dim recurrence ever reaches
+    ``_dataset_wide_start_transient_dims``'s style of threshold even though virtually every
+    episode shows this same tail-window glitch somewhere -- confirmed directly by trying the
+    per-dim version of this check first: it left every one of these dims unsuppressed and
+    the dataset still mean-scored 88.4. Time-based (rather than frame-count) so it still
+    lands on the right window regardless of a dataset's fps or per-episode length, unlike
+    the start-of-episode glitch, which is anchored to step-index 0 exactly because a warm-
+    up artifact happens at the very first logged sample regardless of how long the episode
+    runs afterward.
+
+    Requiring (nearly) every episode to show it, rather than excluding any dim outright,
+    means a real teleop dataset where a recording genuinely ends mid-motion on just a
+    handful of episodes is still flagged on those. Skipped below 5 qualifying episodes, the
+    same floor used by the other dataset-wide baselines.
+    """
+    qualifying = [(s, ep) for s, ep in zip(step_arrays, episodes, strict=True) if len(s) > 0]
+    if len(qualifying) < 5:
+        return False
+    limit = spike_factor * step_p99
+    hits = 0
+    for s, ep in qualifying:
+        tail_start = ep.timestamps[-1] - tail_s
+        in_tail = ep.timestamps[1 : len(s) + 1] >= tail_start
+        if in_tail.any() and np.any(np.abs(s[in_tail]) > limit):
+            hits += 1
+    return hits / len(qualifying) >= min_frac
+
+
 def _suppress_start_transient(
     big: np.ndarray, start_transient_dims: np.ndarray, window: int
 ) -> None:
@@ -1508,6 +1589,17 @@ def _suppress_start_transient(
     w = min(window, len(big))
     for d in np.flatnonzero(start_transient_dims):
         big[:w, d] = False
+
+
+def _suppress_end_frame_glitch(big: np.ndarray, timestamps: np.ndarray, tail_s: float) -> None:
+    """Clear every big-step flag, on every dim, within the final ``tail_s`` seconds of the
+    episode once a dataset-wide end-of-episode glitch has been identified (see
+    ``_dataset_wide_end_frame_glitch``). An earlier jump anywhere before that tail window,
+    while the episode is still doing its own task, is unaffected. Mutates ``big`` in place.
+    """
+    tail_start = timestamps[-1] - tail_s
+    in_tail = timestamps[1 : len(big) + 1] >= tail_start
+    big[in_tail, :] = False
 
 
 def _dataset_wide_start_frame_glitch(
@@ -2038,6 +2130,8 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
         _suppress_start_transient(big, ctx.start_transient_dims, cfg.start_transient_window_frames)
     if ctx.start_frame_glitch:
         big[0, :] = False
+    if ctx.end_frame_glitch:
+        _suppress_end_frame_glitch(big, ep.timestamps, cfg.end_frame_glitch_tail_s)
     task_prefix_frames = ctx.shared_prefix_frames.get(ep.task)
     if task_prefix_frames is not None:
         _suppress_shared_value_prefix(big, task_prefix_frames)
