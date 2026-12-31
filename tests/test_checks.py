@@ -1032,6 +1032,140 @@ def test_smoothness_ignores_a_start_frame_glitch_that_lands_on_a_different_dim_e
     assert results[19].metrics["jumps"] == 1
 
 
+def _redundant_pose_end_glitch_dataset() -> Dataset:
+    """A synthetic dataset with four normal, actively-moving action dims, three of which
+    are redundant restatements of the same underlying motion (like a forward-kinematics-
+    derived end-effector/camera pose), where a big, excess step lands about 2s before
+    literally every episode's own last frame -- but on a *different* one of the three
+    redundant dims each time, never the same dim twice in a row.
+
+    Found on a real Hub dataset (``etince11e/bi_arx5_quest_webxr_test``, a bimanual arm
+    teleoperated via a VR/WebXR headset, 6D continuous-rotation ``*_tcp.r1``..``r6`` action
+    dims): 15/15 episodes carried an "abrupt action jump(s)" `smoothness` flag (mean score
+    88.4), always within ~0.6-3.1s of the episode's own last frame -- the end-effector pose
+    snapping back toward a near-upright orientation the instant the VR controller is
+    released -- but confirmed directly to land on a different, inconsistent subset of the
+    rotation dims each time (e.g. ``right_tcp.r2``/``r4``/``r6`` on one episode,
+    ``left_tcp.r4``/``r5`` on another), so no individual dim's own recurrence ever reaches
+    a per-dim threshold even though virtually every episode shows this same tail-window
+    glitch somewhere.
+
+    Episode lengths vary here (300..395 frames) so the glitch lands at a different absolute
+    frame index each time, but always the same ~2s before that episode's own last frame --
+    confirming the suppression (``_dataset_wide_end_frame_glitch``) is anchored by time, not
+    frame count, unlike the start-of-episode glitch's fixed step-index 0.
+    """
+    n_clean = 20
+    base_n = 300
+    rng = np.random.default_rng(0)
+
+    def active_dims(idx: int, n: int) -> np.ndarray:
+        t = np.arange(n)
+        d0 = 5.0 * np.sin(2 * np.pi * t / n + 0.05 * idx)
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        d2 = 3.0 * np.sin(2 * np.pi * 0.8 * t / n + 1.1 + 0.05 * idx)
+        d3 = 3.5 * np.sin(2 * np.pi * 1.1 * t / n + 1.9 + 0.05 * idx)
+        return np.stack([d0, d1, d2, d3], axis=1)
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        n = len(act)
+        t = np.arange(n)
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    # every clean episode gets the end-of-recording glitch, rotating which of the 3
+    # redundant dims (1, 2, 3) it lands on -- each one individually hit on only ~1/3 of
+    # episodes, well under a per-dim dataset-wide threshold, even though *some* dim is hit
+    # on all of them. The excess is a 2-frame ramp (not a single-frame impulse) so it reads
+    # as one continuous jump rather than a spike immediately reversed back to baseline --
+    # the same shape ``_scripted_start_transient_dataset`` uses for its own start jump.
+    clean = []
+    for i in range(n_clean):
+        n = base_n + 5 * i
+        act = active_dims(i, n)
+        k = n - 60  # ~2s before this episode's own last frame, whatever its length
+        d = 1 + (i % 3)
+        sign = rng.choice([-1, 1])
+        act[k, d] += sign * 4.0
+        act[k + 1, d] += sign * 2.0
+        clean.append(episode(i, act))
+
+    # the same end-of-recording glitch, plus a genuine, unrelated jump well before the
+    # episode's own tail window -- must still be caught
+    extra_n = base_n + 5 * n_clean
+    extra = active_dims(n_clean, extra_n)
+    k = extra_n - 60
+    extra[k, 1] += 4.0
+    extra[k + 1, 1] += 2.0
+    extra[150:, 2] += 3.0
+    extra_ep = episode(n_clean, extra)
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*clean, extra_ep],
+    )
+
+
+def test_smoothness_ignores_an_end_frame_glitch_that_lands_on_a_different_dim_each_time():
+    results = {r.episode_index: r for r in evaluate(_redundant_pose_end_glitch_dataset())}
+
+    for i in range(20):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+    # a genuine jump well before the episode's own tail window is still flagged
+    assert results[20].metrics["jumps"] == 1
+
+
+def _partial_end_frame_glitch_dataset() -> Dataset:
+    """Same end-of-episode glitch as ``_redundant_pose_end_glitch_dataset``, but on only
+    20% of the dataset's episodes -- well under ``end_frame_glitch_min_frac`` -- so it must
+    not be treated as a dataset-wide controller-release glitch. A real teleop dataset where
+    a recording genuinely ends mid-motion on just some episodes must still flag those.
+    """
+    n = 300
+    t = np.arange(n)
+    n_total = 20
+
+    def active_dims(idx: int) -> np.ndarray:
+        d0 = 5.0 * np.sin(2 * np.pi * t / n + 0.05 * idx)
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        return np.stack([d0, d1], axis=1)
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    episodes = []
+    for i in range(n_total):
+        act = active_dims(i)
+        if i % 5 == 0:
+            act = act.copy()
+            act[-60, 1] += 4.0
+            act[-59, 1] += 2.0
+        episodes.append(episode(i, act))
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=episodes,
+    )
+
+
+def test_smoothness_keeps_an_inconsistent_end_jump_flagged():
+    results = {r.episode_index: r for r in evaluate(_partial_end_frame_glitch_dataset())}
+
+    # only 20% of the episodes have the end jump -- well under end_frame_glitch_min_frac --
+    # so each one that has it must still be flagged
+    for i in range(0, 20, 5):
+        assert results[i].metrics["jumps"] == 1, (i, results[i].metrics)
+    for i in range(20):
+        if i % 5 != 0:
+            assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+
 def test_shared_value_prefix_is_scoped_per_task():
     """The shared-prefix detector must compare episodes within the same task, not across
     the whole dataset -- found while fixing the real ``metaworld_mt50`` dataset (50
