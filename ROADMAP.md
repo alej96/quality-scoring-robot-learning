@@ -9,6 +9,58 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Exclude a dim whose step is big somewhere in the final few seconds of nearly every
+      episode, the mirror image of the existing start-of-episode transient exclusion.**
+      Found scanning real Hub datasets beyond the existing validation set
+      (`list_datasets(filter="LeRobot", search="VR teleop"/"quest"/"webxr"/...)`, scoring
+      ~20 with `demoqc score --max-episodes 15`): `etince11e/bi_arx5_quest_webxr_test` (a
+      bimanual arm teleoperated via a VR/WebXR headset, with a 6D continuous-rotation
+      `*_tcp.r1`..`r6` action representation per end-effector) carried an "abrupt action
+      jump(s)" `smoothness` flag on all 15/15 loaded episodes (mean score 88.4). Direct
+      inspection found the biggest step of literally every episode lands within 0.6-3.1s of
+      that episode's own last frame -- a different absolute frame index each time since
+      episode lengths vary (753-1125 frames across the 15 loaded), consistent with the
+      end-effector's commanded pose snapping back toward a near-upright orientation the
+      instant the VR controller is released, still inside the recorded episode, not an
+      individual demo's own jerky ending. The existing `_dataset_wide_start_transient_dims`
+      fix for the equivalent *start*-of-episode pattern doesn't generalize here two ways:
+      it anchors to a fixed small frame count (a scripted controller's reset-and-snap takes
+      the same few control steps regardless of episode length), which this variable-length
+      ending doesn't fit, and it requires one specific dim to recur -- but here the glitch
+      scattered across a different, inconsistent subset of the six rotation dims each time
+      (confirmed directly: `right_tcp.r2`/`r4`/`r6` on one episode, `left_tcp.r4`/`r5` on
+      another), the same "different dim each time" shape `_dataset_wide_start_frame_glitch`
+      already handles for the start, just not anchored to a time window at the end. Fixed
+      by adding `_dataset_wide_end_frame_glitch` (mirrors `_dataset_wide_start_frame_glitch`
+      but checks a `end_frame_glitch_tail_s`-second time window ending at the episode's own
+      last timestamp, instead of step-index 0 only) and `_suppress_end_frame_glitch` (clears
+      every dim's big-step flag in that same tail window once the dataset-wide pattern is
+      confirmed). New
+      `tests/test_checks.py::test_smoothness_ignores_an_end_frame_glitch_that_lands_on_a_different_dim_each_time`
+      (four dims, three of them redundant restatements of the same motion, with a
+      same-direction 2-frame ramp landing on a rotating one of the three about 2s before
+      each of 20 episodes' own last frame, episode lengths varying 300-395 frames so a
+      fixed-frame-count window couldn't catch all of them) fails without this change
+      (confirmed via `git stash` on just `src/demoqc/checks.py`: every episode gets 1
+      "abrupt action jump(s)") and passes with it; a genuine, unrelated jump well before the
+      tail window is still caught. New
+      `tests/test_checks.py::test_smoothness_keeps_an_inconsistent_end_jump_flagged` (only
+      20% of episodes have the end jump, well under `end_frame_glitch_min_frac`) confirms a
+      real teleop dataset where a recording genuinely ends mid-motion on just some episodes
+      still flags those. Validated on the real dataset: `demoqc score
+      etince11e/bi_arx5_quest_webxr_test --max-episodes 15` went from mean 88.4
+      (`smoothness` x15, the false positive, every episode below 100) to mean 93.4
+      (`smoothness` x1 -- confirmed directly this is a genuine, unrelated jump roughly 20-24s
+      before episode 10's own end, nowhere near its tail window). Re-ran the full existing
+      validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`: byte-identical
+      scores and flags before/after this change on every one (97.0 / 94.6 / 89.3 / 99.9 /
+      95.9), confirming this is a no-op whenever a dataset carries no such end-of-recording
+      glitch. `pytest -m network` passes.
+      Follow-up: none known -- the Hub was reachable this session; no other VR/quest/webxr
+      teleop dataset scanned showed the same pattern (most score cleanly either way).
+
 - [x] **Scope `check_relative`'s "unusually short/long" `length` comparison by task, the
       same way its LDLJ comparison already is.** This is the follow-up noted on the LDLJ
       per-task fix below: "the `length` check ... compares the same way, dataset-wide
@@ -4441,3 +4493,13 @@ Work top-down through **Next up**. Each item should ship in one focused session
   from mean 98.1 (`length` x1, the false positive) to mean 98.0 (`length` x3, confirmed
   genuine within-task aborts/overruns the old comparison was masking). Full existing
   validation set unchanged. `pytest -m network` passes. See "Next up" for detail.
+- 2026-12-30: Excluded a dim whose step is big somewhere in the final few seconds of
+  nearly every episode (the mirror image of the existing start-of-episode transient
+  exclusion, anchored by time rather than frame count, and by "some dim, different each
+  time" rather than one specific dim). Fixed a false positive on
+  `etince11e/bi_arx5_quest_webxr_test` (a VR/WebXR-teleoperated bimanual arm): all 15/15
+  episodes carried an "abrupt action jump(s)" flag from the end-effector's commanded pose
+  snapping back toward a near-upright orientation the instant the VR controller is
+  released, mean score 88.4 -> 93.4 (`smoothness` x15 -> x1, the one remaining flag a
+  genuine, unrelated mid-episode jump). Full existing validation set unchanged.
+  `pytest -m network` passes. See "Next up" for detail.
