@@ -1032,6 +1032,81 @@ def test_smoothness_ignores_a_start_frame_glitch_that_lands_on_a_different_dim_e
     assert results[19].metrics["jumps"] == 1
 
 
+def _start_frame_reversal_glitch_dataset() -> Dataset:
+    """Same dataset-wide start-of-episode glitch as ``_redundant_pose_start_glitch_dataset``,
+    but the corrupted sample lands on raw frame 1 (not frame 0) and reverts by raw frame 2 --
+    a reversal spanning step-index 0 and step-index 1 on the same dim, rather than a one-
+    sided jump at step-index 0 alone.
+
+    Found on a real Hub dataset (``unitreerobotics/G1_WBT_Inspire_Push_Wheelchair``, a
+    wheeled-base humanoid): ``base_command.vx`` sits in its ordinary <3 range for the whole
+    episode except for exactly one frame near the very start (raw frame 1), where it spikes
+    to -78 to -112 and then reverts to normal by raw frame 2 -- on 8/15 episodes. The
+    existing ``_dataset_wide_start_frame_glitch`` suppression clears ``big[0, :]`` (step-
+    index 0, the frame-0-to-1 transition) unconditionally once enough episodes show a big
+    step there, which is exactly what this reversal's first half is -- but its second half
+    (step-index 1, the frame-1-to-2 transition back to normal) is a separate, equally big,
+    opposite-signed step that's left untouched, and with its reversal partner (step-index 0)
+    now cleared, the reversal/spike detection below no longer sees it as a pair. It
+    surfaces instead as a brand-new "abrupt action jump" on every episode carrying this
+    artifact (confirmed via ``git stash`` on just ``src/demoqc/checks.py``: 8/15 real
+    episodes flagged, mean score 94.1 -> 96.7 once fixed). As in the frame-0 case, the
+    glitch rotates across a different one of three redundant dims each time, so no single
+    dim's own recurrence reaches a per-dim threshold on its own.
+    """
+    n = 300
+    t = np.arange(n)
+    n_total = 20
+    rng = np.random.default_rng(0)
+
+    def active_dims(idx: int) -> np.ndarray:
+        d0 = 5.0 * np.sin(2 * np.pi * t / n + 0.05 * idx)
+        d1 = 4.0 * np.sin(2 * np.pi * 1.3 * t / n + 0.7 + 0.05 * idx)
+        d2 = 3.0 * np.sin(2 * np.pi * 0.8 * t / n + 1.1 + 0.05 * idx)
+        d3 = 3.5 * np.sin(2 * np.pi * 1.1 * t / n + 1.9 + 0.05 * idx)
+        return np.stack([d0, d1, d2, d3], axis=1)
+
+    def episode(idx: int, act: np.ndarray) -> Episode:
+        return Episode(index=idx, timestamps=t / FPS, frame_index=t, action=act, state=act.copy())
+
+    # 15/20 (75%) episodes get the reverting start-frame glitch, rotating which of the 3
+    # redundant dims (1, 2, 3) it lands on.
+    glitch_idx = [i for i in range(n_total) if i % 4 != 0]
+    glitch_dims = [1 + (i % 3) for i in range(n_total)]
+
+    # a genuine jump well after the episode has settled -- must still be caught, whether
+    # or not that episode also happens to have the start-frame glitch
+    episodes = []
+    for i in range(n_total):
+        act = active_dims(i).copy()
+        if i in glitch_idx:
+            sign = rng.choice([-1, 1])
+            # spikes for exactly one frame, then reverts on its own since the surrounding
+            # frames are untouched
+            act[1, glitch_dims[i]] += sign * 6.0
+        if i == n_total - 1:
+            act[150:, 1] += 3.0
+        episodes.append(episode(i, act))
+
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=episodes,
+    )
+
+
+def test_smoothness_ignores_a_start_frame_glitch_that_reverts_by_frame_2():
+    results = {r.episode_index: r for r in evaluate(_start_frame_reversal_glitch_dataset())}
+
+    for i in range(19):
+        assert results[i].metrics["jumps"] == 0, (i, results[i].metrics)
+
+    # a genuine jump well after the episode has settled is still flagged
+    assert results[19].metrics["jumps"] == 1
+
+
 def _redundant_pose_end_glitch_dataset() -> Dataset:
     """A synthetic dataset with four normal, actively-moving action dims, three of which
     are redundant restatements of the same underlying motion (like a forward-kinematics-

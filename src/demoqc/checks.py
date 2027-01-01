@@ -2129,6 +2129,22 @@ def check_smoothness(ep: Episode, ctx: DatasetContext, cfg: Config, out: Episode
     if ctx.start_transient_dims is not None and ctx.start_transient_dims.any():
         _suppress_start_transient(big, ctx.start_transient_dims, cfg.start_transient_window_frames)
     if ctx.start_frame_glitch:
+        # The dataset-wide start-of-episode artifact this guards against isn't always a
+        # one-sided jump at step-index 0 (raw frame 0 -> 1): on a real dataset
+        # (unitreerobotics/G1_WBT_Inspire_Push_Wheelchair) it's a single corrupted sample
+        # at raw frame 1 that reverts by raw frame 2 -- e.g. base_command.vx sits near 0,
+        # spikes to -78..-112 for exactly one frame, then returns to its normal <3 range --
+        # so step-index 0 and step-index 1 are both big, with opposite sign, on the same
+        # dim: a reversal. Clearing big[0, :] alone leaves step-index 1 dangling once its
+        # reversal partner at index 0 is gone, which the reversal/spike detection below
+        # would otherwise have consumed as one spike; it instead surfaces as a brand-new
+        # "abrupt action jump" on 8/15 episodes (none of them a real defect: the dataset's
+        # own task motion is untouched, confirmed by the value settling back into the same
+        # <3 range other episodes never leave). Clear index 1 too for any dim whose index-0/
+        # index-1 steps already form this same-dim reversal, so the recurring artifact is
+        # fully suppressed instead of leaving a residual jump.
+        carryover_reversal = big[0] & big[1] & (np.sign(step[0]) != np.sign(step[1]))
+        big[1, carryover_reversal] = False
         big[0, :] = False
     if ctx.end_frame_glitch:
         _suppress_end_frame_glitch(big, ep.timestamps, cfg.end_frame_glitch_tail_s)
