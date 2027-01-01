@@ -9,6 +9,53 @@ Work top-down through **Next up**. Each item should ship in one focused session
 
 ## Next up
 
+- [x] **Fix `_dataset_wide_start_frame_glitch`'s suppression leaving a residual "abrupt
+      action jump" when the artifact is a same-dim reversal spanning step-index 0 and 1,
+      not a one-sided jump at step-index 0 alone.** Found scanning real Hub datasets
+      beyond the existing validation set (`list_datasets(filter="LeRobot",
+      search="warehouse"/"wheelchair"/"mobile base"/...)`, scoring ~15 with `demoqc score
+      --max-episodes 15`): `unitreerobotics/G1_WBT_Inspire_Push_Wheelchair` (a wheeled-base
+      humanoid) carried a `smoothness` "1 abrupt action jump(s)" flag on 8/15 episodes
+      (mean score 94.1). Direct inspection found `base_command.vx` sits in its ordinary
+      <3 range for the whole episode except for exactly one frame near the very start (raw
+      frame 1), where it spikes to -78..-112 and reverts to normal by raw frame 2 -- the
+      same "recorder/controller hasn't settled in the first couple of samples" artifact
+      `_dataset_wide_start_frame_glitch` already exists to suppress, just shaped as a
+      reversal instead of a one-sided jump. The existing fix clears `big[0, :]` (the
+      frame-0-to-1 step) unconditionally once enough episodes show a big step there, which
+      is exactly this reversal's first half -- but its second half (the frame-1-to-2 step
+      back to normal, equally big and opposite-signed) is a *separate* step the clearing
+      never touches, and with its reversal partner now gone, the spike/reversal detection
+      downstream no longer pairs them up: the second half survives as a brand-new, residual
+      "abrupt action jump" instead of being consumed as a spike (or suppressed outright,
+      like the first half). Fixed by detecting, before clearing `big[0, :]`, any dim whose
+      step-index 0 and step-index 1 already form a same-dim, opposite-signed reversal, and
+      clearing step-index 1 too for those dims specifically -- every other dim (a lone jump
+      at step-index 0 with no reversal, the original shape this suppression was built for)
+      is unaffected. New
+      `tests/test_checks.py::test_smoothness_ignores_a_start_frame_glitch_that_reverts_by_frame_2`
+      (the existing `_redundant_pose_start_glitch_dataset` shape, but the injected glitch
+      lands on raw frame 1 instead of frame 0 and reverts on its own by raw frame 2) fails
+      without this change (confirmed via `git stash` on just `src/demoqc/checks.py`: 15/19
+      episodes carry a residual jump) and passes with it; a genuine jump well after the
+      episode has settled is still caught. Validated on the real dataset: `demoqc score
+      unitreerobotics/G1_WBT_Inspire_Push_Wheelchair --max-episodes 15` went from mean 94.1
+      (`smoothness` x9) to mean 96.7 (`smoothness` x2 -- confirmed directly these are
+      genuine, unrelated mid-episode jumps on episodes 0 and 6, nowhere near frame 0/1).
+      Re-ran the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`:
+      byte-identical scores and flags before/after this change on every one (97.0 / 94.6 /
+      89.3 / 99.9 / 95.9), confirming this is a no-op whenever a dataset carries no such
+      start-of-episode reversal. `pytest -m network` passes.
+      Follow-up: none known -- every other dataset scanned this session
+      (`TrossenRoboticsCommunity/aloha_static_peg_insertion` -- not a LeRobot dataset,
+      correctly rejected; `lerobot/unitreeh1_warehouse` -- genuine sensor glitches, correctly
+      flagged; `garySue/pouring`, `cortx-labs/bimanual-surface-wiping`,
+      `dragon-95/so100_sorting`, `pranavsaroha/bimanual_laundry_so101`,
+      `hacks101/pick-a-bolts-300`, `thomas0829/bimanual-so101-stacking-blocks`) scored
+      cleanly with only ordinary idle/smoothness/gripper_chatter flags.
+
 - [x] **Exclude a dim whose step is big somewhere in the final few seconds of nearly every
       episode, the mirror image of the existing start-of-episode transient exclusion.**
       Found scanning real Hub datasets beyond the existing validation set
@@ -4502,4 +4549,12 @@ Work top-down through **Next up**. Each item should ship in one focused session
   snapping back toward a near-upright orientation the instant the VR controller is
   released, mean score 88.4 -> 93.4 (`smoothness` x15 -> x1, the one remaining flag a
   genuine, unrelated mid-episode jump). Full existing validation set unchanged.
+  `pytest -m network` passes. See "Next up" for detail.
+- 2026-12-31: Fixed `_dataset_wide_start_frame_glitch`'s suppression leaving a residual
+  "abrupt action jump" when the artifact is a same-dim reversal spanning step-index 0 and
+  1 (a corrupted single sample that reverts by the next frame) instead of a one-sided jump
+  at step-index 0 alone. Found on `unitreerobotics/G1_WBT_Inspire_Push_Wheelchair`: its
+  `base_command.vx` spikes for exactly one frame near the start of 8/15 episodes and
+  reverts on its own, mean score 94.1 -> 96.7 (`smoothness` x9 -> x2, the two remaining
+  flags genuine mid-episode jumps). Full existing validation set unchanged.
   `pytest -m network` passes. See "Next up" for detail.
