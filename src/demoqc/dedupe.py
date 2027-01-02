@@ -209,6 +209,30 @@ def find_duplicates(
     if ctx.action_scale is None:
         return groups
 
+    # Dims check_smoothness has already ruled out as carrying no usable motion signal
+    # (``ctx.step_p99`` is NaN for a dim that's a gripper/velocity-command/unused-side dim,
+    # a noise- or scale-dominated outlier, or one that simply never moves beyond its own
+    # scale's noise floor) must be excluded here too, not just ``np.isfinite(ctx.action_scale)``
+    # -- the far narrower "never varies at all, dataset-wide" test. Every such dim still gets
+    # divided by its own (real but tiny or noise-dominated) scale below, which can inflate its
+    # contribution to the resampled L2 distance out of proportion to how much it actually
+    # reflects the demonstration's shape -- found on a real Hub dataset
+    # (``inaas/dual_needle_psm2_wrist``): two of its 9 action dims are near-constant position
+    # axes that ``check_smoothness`` already excludes (their own step is within noise of 0
+    # once normalized by their equally tiny scale), yet including them here roughly doubled
+    # every pairwise nearest-neighbour distance in the dataset (9.3-18.75 vs. 4.2-6.1 with
+    # them excluded) -- diluting the genuine relative-similarity signal the near-duplicate
+    # threshold depends on with a near-uniform noise floor. The same mechanism already fixed
+    # for check_smoothness's LDLJ trajectory (excluding a gripper's deliberate snap so a
+    # second, deliberate re-grip doesn't read as "jerkier") applies just as directly here: a
+    # re-grip timing difference between two otherwise-identical demos must not make them read
+    # as less similar than they are. ``np.isfinite(ctx.action_scale)`` is kept in the mask (not
+    # just ``isfinite(ctx.step_p99)``) as a defensive belt-and-braces: every dim with a finite
+    # ``step_p99`` already has a finite ``action_scale`` by construction, but intersecting both
+    # guarantees ``seg / ctx.action_scale`` below is never divided by a NaN instead of relying
+    # on that invariant holding for every exclusion path.
+    usable_dims = np.isfinite(ctx.action_scale) & np.isfinite(ctx.step_p99)
+
     result_by_idx = {r.episode_index: r for r in results}
     indices: list[int] = []
     vectors: list[np.ndarray] = []
@@ -219,7 +243,7 @@ def find_duplicates(
         if seg is None:
             continue
         seg = _unwrap_angular(seg, ctx.angular_dims)
-        scaled = (seg / ctx.action_scale)[:, np.isfinite(ctx.action_scale)]
+        scaled = (seg / ctx.action_scale)[:, usable_dims]
         if scaled.shape[1] == 0:
             continue
         indices.append(ep.index)

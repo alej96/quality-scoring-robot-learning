@@ -155,6 +155,76 @@ def test_near_duplicate_detected_despite_wrapped_angle_dim():
     assert all(set(g.episodes) == {8, 9} for g in groups), groups
 
 
+def _gripper_near_duplicate_dataset() -> Dataset:
+    """A synthetic dataset with one continuous joint dim plus a gripper dim: episodes 8
+    and 9 share the *exact* same joint trajectory (the same demonstration) but differ in
+    when/how often the gripper snaps -- a single grasp vs. a grasp, release and re-grasp,
+    the kind of incidental retry that doesn't change the underlying motion at all. Eight
+    distractor episodes, each with its own distinct joint amplitude/frequency/phase (a
+    genuinely different task motion) plus a single, ordinary gripper snap, establish the
+    dataset's own "how similar are unrelated episodes normally" baseline.
+    """
+    n = 150  # 5s at FPS
+
+    def episode(idx: int, joint_amp: float, joint_freq: float, joint_phase: float, snaps):
+        t = np.linspace(0, 1, n)
+        joint = joint_amp * np.sin(2 * np.pi * joint_freq * t + joint_phase)
+        gripper = np.zeros(n)
+        state = 0.0
+        for f in snaps:
+            state = 1.0 - state
+            gripper[f:] = state
+        action = np.stack([joint, gripper], axis=1)
+        frame_index = np.arange(n)
+        return Episode(
+            index=idx,
+            timestamps=frame_index / FPS,
+            frame_index=frame_index,
+            action=action,
+            state=action.copy(),
+        )
+
+    distractors = [episode(i, 10.0 + 1.0 * i, 3.0, 0.2 * i, [70 + i]) for i in range(8)]
+    pair_a = episode(8, 5.0, 2.0, 0.0, [70])
+    pair_b = episode(9, 5.0, 2.0, 0.0, [50, 90])  # same joint motion, different grasp timing
+    return Dataset(
+        root=Path("."),
+        fps=float(FPS),
+        codebase_version="v3.0",
+        robot_type=None,
+        episodes=[*distractors, pair_a, pair_b],
+        action_names=["joint_0", "gripper"],
+    )
+
+
+def test_near_duplicate_detected_despite_gripper_regrip_timing():
+    # A gripper's deliberate, near-instantaneous open/close snap is already excluded from
+    # check_smoothness's jump/spike and LDLJ-jerk detection (see
+    # test_smoothness_jerkier_than_peers_excludes_gripper_regrips in test_checks.py) because
+    # its full-range swing dwarfs a continuous joint's own motion -- but find_duplicates
+    # divided by the dataset's raw per-dim scale (ctx.action_scale) without reading that same
+    # exclusion, so a gripper dim's contribution to the near-duplicate distance was never
+    # suppressed. Here episodes 8 and 9 run the identical joint trajectory (the same demo)
+    # and differ only in an incidental re-grip; without excluding the gripper dim, that
+    # timing difference alone (distance 0.688) sits far above this dataset's own adaptive
+    # near-duplicate threshold (0.035, from the tight, genuinely-unrelated distractor
+    # cluster), so the pair goes undetected -- a false negative, not merely a noisier
+    # distance. Fails without the fix (confirmed via `git stash` on just
+    # `src/demoqc/dedupe.py`): `groups` comes back empty, missing the pair entirely.
+    ds = _gripper_near_duplicate_dataset()
+    cfg = Config()
+    results = evaluate(ds, cfg)
+    ctx = DatasetContext.build(ds, cfg)
+    assert ctx.gripper_dims == [1]
+
+    groups = find_duplicates(ds, results, ctx, cfg)
+
+    near = [g for g in groups if g.kind == "near"]
+    assert any(set(g.episodes) == {8, 9} for g in near), groups
+    # the fix must not start flagging the dataset's genuinely unrelated episodes as a result
+    assert all(set(g.episodes) == {8, 9} for g in groups), groups
+
+
 def test_unwrap_angular_is_a_no_op_without_a_wrap_crossing():
     seg = np.array([[0.1, 5.0], [0.2, 5.1], [0.3, 4.9]])
     angular = np.array([True, False])
