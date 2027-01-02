@@ -3349,6 +3349,54 @@ Work top-down through **Next up**. Each item should ship in one focused session
   abrupt action jump. Validated on `unitreerobotics/G1_WBT_Inspire_Take_Plates_Into_Dishwasher`
   (full 300 episodes): mean 80.5 -> 95.9, `smoothness` x302 -> x164. Full existing validation
   set unchanged. See "Next up" for detail.
+- [x] **Exclude the same no-usable-signal action dims from `dedupe`'s near-duplicate
+      distance that `check_smoothness` already excludes from jump/spike and LDLJ-jerk
+      detection.** Found scanning real Hub datasets beyond the existing validation set
+      (`list_datasets(filter="LeRobot", search="syringe"/"needle"/"tactile"/...)`, scoring
+      ~25 with `demoqc score --max-episodes 15/20`): `inaas/dual_needle_psm2_wrist` (a
+      Unity-simulated dual-needle surgical task) carried a `duplicate` "near-duplicate of
+      episode 0 (distance 9.325)" flag on episode 4, an oddly large distance for a "near"
+      match -- every other real dataset's near-duplicate distances seen so far are well
+      under 1. Direct inspection found the cause: two of this dataset's 9 action dims
+      (near-constant position axes) have `ctx.step_p99` already `NaN` -- `check_smoothness`
+      already excludes them as carrying no usable motion signal, their own frame-to-frame
+      step being within noise of 0 once normalized by their equally tiny IQR-based scale --
+      but `find_duplicates` divided by `ctx.action_scale` directly, filtered only by
+      `np.isfinite(ctx.action_scale)` (a far narrower test: only a dim that's *exactly*
+      constant dataset-wide, not just noise-dominated, ever gets `NaN`'d there). Recomputing
+      this dataset's near-duplicate distances with those two dims excluded (matching
+      `step_p99`'s mask) roughly halved every pairwise nearest-neighbour distance in the
+      dataset (9.3-18.75 -> 4.2-6.1, confirmed directly) -- the noise floor from two
+      uninformative dims was diluting the genuine relative-similarity signal the adaptive
+      threshold depends on, uniformly across every pair. This is the same mechanism already
+      fixed for `check_smoothness`'s LDLJ trajectory on `shylee/so100_cube` (excluding a
+      gripper's deliberate snap so a second, deliberate re-grip doesn't read as "jerkier"):
+      `find_duplicates` never read that exclusion either, so a gripper re-grip timing
+      difference between two otherwise-identical demos can inflate their distance past the
+      near-duplicate threshold too, a false negative. Fixed by intersecting
+      `np.isfinite(ctx.action_scale)` with `np.isfinite(ctx.step_p99)` into one `usable_dims`
+      mask before building each episode's near-duplicate vector, reusing the exact dim set
+      `check_smoothness` already computes (gripper, velocity-command, unused-side,
+      noise/scale-outlier, and near-constant dims) instead of recomputing or guessing a new
+      one. New `tests/test_dedupe.py::test_near_duplicate_detected_despite_gripper_regrip_timing`
+      (two episodes share the identical joint trajectory but differ in an incidental
+      gripper re-grip, against 8 distractor episodes with genuinely different motion)
+      fails without this change (confirmed via `git stash` on just `src/demoqc/dedupe.py`):
+      the pair's distance (0.688) sits far above the dataset's own adaptive threshold
+      (0.035) with the gripper dim included, so `find_duplicates` returns no groups at all,
+      missing the pair entirely; with the fix the pair's distance drops to 0.0 (identical
+      once the gripper dim is excluded) and is correctly grouped, with no spurious group on
+      the genuinely unrelated distractors. Validated on the real dataset: `demoqc score
+      inaas/dual_needle_psm2_wrist --max-episodes 15` lost the spurious `duplicate` flag
+      entirely (mean score 89.0 -> 90.7, `duplicate` x1 -> none); `demoqc dedupe` on the
+      same dataset now finds no duplicate groups, consistent with it being a set of
+      genuinely distinct demos, not confirming a new, different pair instead. Re-ran
+      `demoqc dedupe` on the full existing validation set (`lerobot/svla_so101_pickplace`,
+      `masato-ka/so100_cutlery_handling_simple`, `aaronsu11/so100_lego`,
+      `shylee/so100_cube`, `jccj/so100_block_in_cup`) at `--max-episodes 20`: "no duplicate
+      episodes found" on every one, unchanged, confirming this is a no-op whenever a
+      dataset has no dim `check_smoothness` would otherwise exclude. `pytest -m network`
+      passes.
 
 ## Needs the owner
 
@@ -4558,3 +4606,14 @@ Work top-down through **Next up**. Each item should ship in one focused session
   reverts on its own, mean score 94.1 -> 96.7 (`smoothness` x9 -> x2, the two remaining
   flags genuine mid-episode jumps). Full existing validation set unchanged.
   `pytest -m network` passes. See "Next up" for detail.
+- 2027-01-01: Fixed `find_duplicates`'s near-duplicate distance including action dims
+  `check_smoothness` already excludes as carrying no usable motion signal (gripper,
+  velocity-command, unused-side, noise/scale-outlier and near-constant dims). Found on
+  `inaas/dual_needle_psm2_wrist`: two near-constant position dims alone roughly doubled
+  every pairwise nearest-neighbour distance, diluting the signal the adaptive
+  near-duplicate threshold depends on and masking a spurious "near-duplicate of episode 0
+  (distance 9.325)" flag as a plausible-looking number; fixing it drops the mean score
+  89.0 -> 90.7 (`duplicate` x1 -> none). Also closes the gripper-re-grip false negative
+  this shares with the already-fixed LDLJ case (`shylee/so100_cube`). `demoqc dedupe` on
+  the full existing validation set is unchanged ("no duplicate episodes found" on all
+  five). `pytest -m network` passes. See "Next up" for detail.
